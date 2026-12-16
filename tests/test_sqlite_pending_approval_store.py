@@ -474,3 +474,35 @@ async def test_finding_a_redacted_secret_collision_fails_closed(tmp_path: Path) 
     })
     updated_ns = await store.get("call-nonsecret-ok")
     assert updated_ns is not None and updated_ns["reason"] == "v2" and updated_ns["expires_at"] == orig_ns["expires_at"]
+
+
+@pytest.mark.asyncio
+async def test_secret_dict_keys_are_never_stored_in_plaintext(tmp_path) -> None:
+    import json
+    import sqlite3
+
+    store = SqlitePendingApprovalStore(tmp_path / "redaction.db")
+    await store.initialize()
+    await store.save({
+        "tool_call_id": "call-pw",
+        "session_id": "s1",
+        "project_id": "p1",
+        "tool_name": "deploy",
+        "arguments": {"command": "deploy", "password": "hunter2secret"},
+        "status": "PENDING",
+    })
+    await store.save({
+        "tool_call_id": "call-ok",
+        "session_id": "s1",
+        "project_id": "p1",
+        "tool_name": "deploy",
+        "arguments": {"a": "password=", "b": "x"},
+        "status": "PENDING",
+    })
+
+    with sqlite3.connect(tmp_path / "redaction.db") as conn:
+        rows = dict(conn.execute("SELECT tool_call_id, arguments_json FROM pending_approvals"))
+    assert "hunter2secret" not in rows["call-pw"]
+    assert json.loads(rows["call-pw"])["command"] == "deploy"
+    assert json.loads(rows["call-ok"])["b"] == "x"
+    assert (await store.get("call-ok")) is not None

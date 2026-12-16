@@ -275,3 +275,50 @@ def test_scan_workspace_clean_file_passes_gate(tmp_path: Path) -> None:
     assert res.passed_gate is True
     assert len(res.findings) == 0
     assert "Security scan completed: 0 findings" in res.summary
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"password": "hunter2secret"},
+        {"api_key": "abcd1234efgh5678"},
+        {"client_secret": "abcd1234efgh5678"},
+        {"db": {"user": "u", "passwd": "hunter2secret"}},
+        {"headers": [{"Authorization": "Bearer abc.def"}]},
+    ],
+)
+def test_redact_json_masks_secret_keys_and_stays_valid_json(payload) -> None:
+    import json
+
+    raw = json.dumps(payload, sort_keys=True)
+    redacted = SecretRedactor.redact_json(raw)
+
+    assert json.loads(redacted) is not None
+    for leaked in ("hunter2secret", "abcd1234efgh5678", "abc.def"):
+        assert leaked not in redacted
+    assert "[REDACTED_SECRET]" in redacted
+    assert "[REDACTED_SECRET]" not in SecretRedactor.redact_json('{"env": "staging", "max_tokens": 100}')
+
+
+def test_redact_json_keeps_non_secret_fields_and_is_never_corrupted() -> None:
+    import json
+
+    tricky = json.dumps({"a": "password=", "b": "x", "max_tokens": 100, "enabled": True})
+    redacted = SecretRedactor.redact_json(tricky)
+    decoded = json.loads(redacted)
+
+    assert decoded["b"] == "x"
+    assert decoded["max_tokens"] == 100
+    assert decoded["enabled"] is True
+
+
+@pytest.mark.parametrize(
+    "text",
+    ['{"password": "hunter2secret"}', "password=hunter2secret", "api_key=abcd1234efgh5678"],
+)
+def test_text_redaction_covers_quoted_json_keys_and_bare_assignments(text: str) -> None:
+    redacted = SecretRedactor.redact(text)
+
+    assert "hunter2secret" not in redacted
+    assert "abcd1234efgh5678" not in redacted
+    assert "[REDACTED_SECRET]" in redacted
