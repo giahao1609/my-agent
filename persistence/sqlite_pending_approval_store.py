@@ -16,6 +16,33 @@ def _utc_iso_now() -> str:
     return datetime.now(UTC).isoformat()
 
 
+def _normalize_optional_id(value: Any) -> str | None:
+    if value is None:
+        return None
+    text = value.strip() if isinstance(value, str) else str(value).strip()
+    return text or None
+
+
+def _canonical_arguments_json(arguments: Any, *, redact: bool = False) -> str:
+    if arguments is None:
+        normalized: dict[str, Any] = {}
+    elif isinstance(arguments, dict):
+        normalized = arguments
+    elif hasattr(arguments, "items"):
+        normalized = dict(arguments.items())
+    else:
+        raise ValueError("approval arguments must be a mapping.")
+    raw_json = json.dumps(normalized, sort_keys=True)
+    if redact:
+        try:
+            from core.security_scanner import SecretRedactor
+            redacted = SecretRedactor.redact(raw_json)
+            return json.dumps(json.loads(redacted), sort_keys=True)
+        except Exception:
+            return raw_json
+    return raw_json
+
+
 class SqlitePendingApprovalStore:
     """Durable SQLite-backed store for pending tool approval requests.
 
@@ -152,8 +179,13 @@ class SqlitePendingApprovalStore:
     def _save_sync(self, approval: dict[str, Any]) -> None:
         tool_call_id = approval["tool_call_id"]
         now_dt = datetime.now(UTC)
+        incoming_session = _normalize_optional_id(approval.get("session_id"))
+        incoming_project = _normalize_optional_id(approval.get("project_id"))
+        incoming_tool = _normalize_optional_id(approval.get("tool_name"))
+        incoming_task = _normalize_optional_id(approval.get("task_id"))
 
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             existing = conn.execute(
                 "SELECT * FROM pending_approvals WHERE tool_call_id = ?",
                 (tool_call_id,),
@@ -161,63 +193,85 @@ class SqlitePendingApprovalStore:
 
             if existing is not None:
                 existing_dict = self._row_to_dict(existing)
-                # 1. Scope collision checks - fail closed
-                if (
-                    existing_dict.get("session_id")
-                    and approval.get("session_id")
-                    and existing_dict.get("session_id") != approval.get("session_id")
+                # 1. Symmetric scope & identity consistency checks - fail closed (no adoption or omission bypass)
+                for field, label, incoming_val in (
+                    ("session_id", "sessions", incoming_session),
+                    ("project_id", "projects", incoming_project),
+                    ("task_id", "tasks", incoming_task),
+                    ("tool_name", "tool_name", incoming_tool),
                 ):
-                    raise ValueError(
-                        f"tool_call_id collision across sessions: {tool_call_id} "
-                        f"({existing_dict.get('session_id')} != {approval.get('session_id')})"
-                    )
-                if (
-                    existing_dict.get("project_id")
-                    and approval.get("project_id")
-                    and existing_dict.get("project_id") != approval.get("project_id")
-                ):
-                    raise ValueError(
-                        f"tool_call_id collision across projects: {tool_call_id} "
-                        f"({existing_dict.get('project_id')} != {approval.get('project_id')})"
-                    )
-                if (
-                    existing_dict.get("tool_name")
-                    and approval.get("tool_name")
-                    and existing_dict.get("tool_name") != approval.get("tool_name")
-                ):
-                    raise ValueError(
-                        f"tool_call_id collision across tool_name: {tool_call_id} "
-                        f"({existing_dict.get('tool_name')} != {approval.get('tool_name')})"
-                    )
-
-                # 2. Terminal state / resurrection check
-                existing_status = existing_dict.get("status", "PENDING")
-                is_curr_expired = self.is_expired(existing_dict, now_dt)
-                if existing_status in {"APPROVED", "REJECTED", "EXPIRED"} or is_curr_expired:
-                    if approval.get("status", "PENDING") == "PENDING":
-                        term_reason = "EXPIRED" if is_curr_expired else existing_status
+                    existing_val = _normalize_optional_id(existing_dict.get(field))
+                    if existing_val != incoming_val:
+                        if existing_val is None:
+                            raise ValueError(
+                                f"Cannot assign {field} '{incoming_val}' to existing approval "
+                                f"{tool_call_id} with missing {field} ownership"
+                            )
+                        if incoming_val is None:
+                            raise ValueError(
+                                f"Cannot overwrite {field}-owned approval {tool_call_id} without "
+                                f"matching {field} (existing: {existing_val})"
+                            )
                         raise ValueError(
-                            f"Cannot resurrect terminal/expired approval {tool_call_id} "
-                            f"(current status: {term_reason})"
+                            f"tool_call_id collision across {label}: {tool_call_id} "
+                            f"({existing_val} != {incoming_val})"
                         )
 
-                # 3. Idempotent re-save of PENDING: preserve original created_at and expires_at!
-                # Do NOT extend TTL or overwrite resolution info.
+                # 2. Terminal state / resurrection check (only PENDING checks TTL expiration)
+                existing_status = existing_dict.get("status", "PENDING")
+                is_curr_expired = existing_status == "EXPIRED" or (
+                    existing_status == "PENDING" and self.is_expired(existing_dict, now_dt)
+                )
+                if existing_status in {"APPROVED", "REJECTED", "EXPIRED"} or is_curr_expired:
+                    term_reason = (
+                        "EXPIRED"
+                        if existing_status == "PENDING" and is_curr_expired
+                        else existing_status
+                    )
+                    raise ValueError(
+                        f"Cannot resurrect terminal/expired approval {tool_call_id} "
+                        f"(current status: {term_reason})"
+                    )
+                if approval.get("status", "PENDING") != "PENDING":
+                    raise ValueError(
+                        f"Cannot transition approval {tool_call_id} via save(); use claim_and_resolve()"
+                    )
+
+                # 3. Operation payload immutability: existing PENDING arguments cannot change,
+                #    and fail closed when redaction prevents verifying raw equivalence.
+                if "arguments" in approval:
+                    existing_raw_json = _canonical_arguments_json(existing_dict.get("arguments"))
+                    incoming_raw_json = _canonical_arguments_json(approval.get("arguments"))
+                    incoming_redacted_json = _canonical_arguments_json(
+                        approval.get("arguments"), redact=True
+                    )
+                    redaction_involved = (
+                        "[REDACTED_" in existing_raw_json
+                        or incoming_raw_json != incoming_redacted_json
+                    )
+                    if redaction_involved or existing_raw_json != incoming_raw_json:
+                        raise ValueError(
+                            f"Cannot verify or modify arguments of existing PENDING approval {tool_call_id}"
+                        )
+
+                # 4. Idempotent re-save of PENDING: preserve identity, arguments, created_at, expires_at
+                reason_val = approval.get("reason", existing_dict.get("reason", ""))
+                risk_val = approval.get("risk_explanation", existing_dict.get("risk_explanation", ""))
+                try:
+                    from core.security_scanner import SecretRedactor
+                    reason_val = SecretRedactor.redact(reason_val)
+                    risk_val = SecretRedactor.redact(risk_val)
+                except Exception:
+                    pass
                 conn.execute(
                     """
                     UPDATE pending_approvals
-                    SET task_id = ?, session_id = ?, project_id = ?, tool_name = ?,
-                        arguments_json = ?, reason = ?, risk_explanation = ?, prompt = ?
-                    WHERE tool_call_id = ?
+                    SET reason = ?, risk_explanation = ?, prompt = ?
+                    WHERE tool_call_id = ? AND status = 'PENDING'
                     """,
                     (
-                        approval.get("task_id", existing_dict.get("task_id")),
-                        approval.get("session_id", existing_dict.get("session_id")),
-                        approval.get("project_id", existing_dict.get("project_id")),
-                        approval.get("tool_name", existing_dict.get("tool_name")),
-                        json.dumps(approval.get("arguments") or existing_dict.get("arguments") or {}),
-                        approval.get("reason", existing_dict.get("reason", "")),
-                        approval.get("risk_explanation", existing_dict.get("risk_explanation", "")),
+                        reason_val,
+                        risk_val,
                         approval.get("prompt", existing_dict.get("prompt", "")),
                         tool_call_id,
                     ),
@@ -240,7 +294,7 @@ class SqlitePendingApprovalStore:
 
             reason = approval.get("reason", "")
             risk_explanation = approval.get("risk_explanation", "")
-            raw_args = json.dumps(approval.get("arguments") or {})
+            raw_args = _canonical_arguments_json(approval.get("arguments"))
             try:
                 from core.security_scanner import SecretRedactor
                 reason = SecretRedactor.redact(reason)
@@ -259,10 +313,10 @@ class SqlitePendingApprovalStore:
                 """,
                 (
                     tool_call_id,
-                    approval.get("task_id"),
-                    approval.get("session_id"),
-                    approval.get("project_id"),
-                    approval.get("tool_name", ""),
+                    incoming_task,
+                    incoming_session,
+                    incoming_project,
+                    incoming_tool or "",
                     arguments_json,
                     reason,
                     risk_explanation,
@@ -378,26 +432,25 @@ class SqlitePendingApprovalStore:
                     f"Approval task mismatch: {rec.get('task_id')} != {task_id}"
                 )
 
-            # Expiry check
-            if self.is_expired(rec, now_dt):
-                if curr_status != "EXPIRED":
-                    conn.execute(
-                        """
-                        UPDATE pending_approvals
-                        SET status = 'EXPIRED', resolved_at = ?, resolution_note = ?
-                        WHERE tool_call_id = ?
-                        """,
-                        (now_iso, "Approval TTL expired prior to execution", tool_call_id),
-                    )
-                    conn.commit()
-                raise PermissionError(
-                    f"Approval for tool call {tool_call_id} has expired (TTL elapsed)"
-                )
-
-            # Terminal state check
-            if curr_status in {"APPROVED", "REJECTED", "EXPIRED"}:
+            # Terminal state check MUST run before TTL expiration so terminal records stay immutable.
+            if curr_status in {"APPROVED", "REJECTED", "EXPIRED"} or curr_status != "PENDING":
                 raise ValueError(
                     f"Approval for tool call {tool_call_id} is in non-pending state: {curr_status}"
+                )
+
+            # Only PENDING approvals transition to EXPIRED when TTL elapses.
+            if self.is_expired(rec, now_dt):
+                conn.execute(
+                    """
+                    UPDATE pending_approvals
+                    SET status = 'EXPIRED', resolved_at = ?, resolution_note = ?
+                    WHERE tool_call_id = ? AND status = 'PENDING'
+                    """,
+                    (now_iso, "Approval TTL expired prior to execution", tool_call_id),
+                )
+                conn.commit()
+                raise PermissionError(
+                    f"Approval for tool call {tool_call_id} has expired (TTL elapsed)"
                 )
 
             try:

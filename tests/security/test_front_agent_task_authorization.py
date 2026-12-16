@@ -1152,3 +1152,318 @@ async def test_sec_18_resolve_user_approval_direct_fails_closed_on_missing_or_fo
 
     beta_row = await sqlite_approvals.get("call-beta-direct")
     assert beta_row is not None and beta_row["status"] == "PENDING"
+
+
+@pytest.mark.asyncio
+async def test_sec_19_f1_terminal_approval_immutable_across_sqlite_and_inmemory(
+    tmp_path: Path,
+) -> None:
+    """F1: APPROVED/REJECTED/EXPIRED remain terminal after TTL expiry; only PENDING -> EXPIRED allowed."""
+    sqlite_store = SqlitePendingApprovalStore(tmp_path / "f1_sec.db")
+    await sqlite_store.initialize()
+    mem_store = InMemoryPendingApprovalStore()
+    past_iso = (datetime.now(UTC) - timedelta(hours=2)).isoformat()
+    future_iso = (datetime.now(UTC) + timedelta(hours=2)).isoformat()
+
+    for label, store in (("sqlite", sqlite_store), ("memory", mem_store)):
+        # 1. APPROVED + expired TTL + replay
+        app_id = f"call-{label}-approved"
+        await store.save({
+            "tool_call_id": app_id,
+            "task_id": "task-alpha-1",
+            "project_id": "proj-alpha",
+            "session_id": "sess-1",
+            "tool_name": "write_file",
+            "expires_at": future_iso,
+        })
+        await store.claim_and_resolve(app_id, status="APPROVED", task_id="task-alpha-1", project_id="proj-alpha", note="user-ok")
+        # Force TTL into past
+        if isinstance(store, SqlitePendingApprovalStore):
+            with store._connect() as conn:
+                conn.execute("UPDATE pending_approvals SET expires_at = ? WHERE tool_call_id = ?", (past_iso, app_id))
+        else:
+            async with store._lock:
+                store._store[app_id]["expires_at"] = past_iso
+
+        before_app = await store.get(app_id)
+        with pytest.raises(ValueError, match="non-pending state: APPROVED"):
+            await store.claim_and_resolve(app_id, status="REJECTED", task_id="task-alpha-1", project_id="proj-alpha", note="late-replay")
+        assert await store.get(app_id) == before_app
+
+        # 2. REJECTED + expired TTL + replay
+        rej_id = f"call-{label}-rejected"
+        await store.save({
+            "tool_call_id": rej_id,
+            "task_id": "task-alpha-1",
+            "project_id": "proj-alpha",
+            "session_id": "sess-1",
+            "tool_name": "write_file",
+            "expires_at": future_iso,
+        })
+        await store.claim_and_resolve(rej_id, status="REJECTED", task_id="task-alpha-1", project_id="proj-alpha", note="user-no")
+        if isinstance(store, SqlitePendingApprovalStore):
+            with store._connect() as conn:
+                conn.execute("UPDATE pending_approvals SET expires_at = ? WHERE tool_call_id = ?", (past_iso, rej_id))
+        else:
+            async with store._lock:
+                store._store[rej_id]["expires_at"] = past_iso
+
+        before_rej = await store.get(rej_id)
+        with pytest.raises(ValueError, match="non-pending state: REJECTED"):
+            await store.claim_and_resolve(rej_id, status="APPROVED", task_id="task-alpha-1", project_id="proj-alpha", note="late-replay")
+        assert await store.get(rej_id) == before_rej
+
+        # 3. PENDING + expired TTL -> EXPIRED, then repeated resolution fails without mutation
+        exp_id = f"call-{label}-pending-exp"
+        await store.save({
+            "tool_call_id": exp_id,
+            "task_id": "task-alpha-1",
+            "project_id": "proj-alpha",
+            "session_id": "sess-1",
+            "tool_name": "delete_path",
+            "expires_at": past_iso,
+        })
+        with pytest.raises(PermissionError, match="expired"):
+            await store.claim_and_resolve(exp_id, status="APPROVED", task_id="task-alpha-1", project_id="proj-alpha")
+        first_exp = await store.get(exp_id)
+        assert first_exp is not None and first_exp["status"] == "EXPIRED"
+
+        with pytest.raises(ValueError, match="non-pending state: EXPIRED"):
+            await store.claim_and_resolve(exp_id, status="APPROVED", task_id="task-alpha-1", project_id="proj-alpha", note="retry")
+        assert await store.get(exp_id) == first_exp
+
+        # 4. Concurrent resolution on PENDING
+        race_id = f"call-{label}-race-f1"
+        await store.save({
+            "tool_call_id": race_id,
+            "task_id": "task-alpha-1",
+            "project_id": "proj-alpha",
+            "session_id": "sess-1",
+            "tool_name": "run_command",
+        })
+        outcomes = await asyncio.gather(
+            store.claim_and_resolve(race_id, status="APPROVED", task_id="task-alpha-1", project_id="proj-alpha"),
+            store.claim_and_resolve(race_id, status="REJECTED", task_id="task-alpha-1", project_id="proj-alpha"),
+            return_exceptions=True,
+        )
+        wins = [r for r in outcomes if isinstance(r, dict)]
+        errs = [r for r in outcomes if isinstance(r, ValueError)]
+        assert len(wins) == 1 and len(errs) == 1
+        final_race = await store.get(race_id)
+        assert final_race is not None and final_race["status"] == wins[0]["status"]
+
+
+@pytest.mark.asyncio
+async def test_sec_20_f2_inmemory_resurrection_and_scope_collision_blocked(tmp_path: Path) -> None:
+    """F2: InMemoryPendingApprovalStore.save() blocks terminal resurrection, cross-scope reuse, and TTL reset."""
+    mem_store = InMemoryPendingApprovalStore()
+    past_iso = (datetime.now(UTC) - timedelta(hours=1)).isoformat()
+
+    for idx, term_status in enumerate(("APPROVED", "REJECTED", "EXPIRED")):
+        cid = f"call-mem-term-{idx}"
+        await mem_store.save({
+            "tool_call_id": cid,
+            "task_id": "task-alpha-1",
+            "project_id": "proj-alpha",
+            "session_id": "sess-1",
+            "tool_name": "bash",
+            "status": "PENDING",
+        })
+        if term_status in {"APPROVED", "REJECTED"}:
+            await mem_store.claim_and_resolve(cid, status=term_status, task_id="task-alpha-1", project_id="proj-alpha", note="final")
+        else:
+            async with mem_store._lock:
+                mem_store._store[cid]["expires_at"] = past_iso
+            with pytest.raises(PermissionError):
+                await mem_store.claim_and_resolve(cid, status="APPROVED", task_id="task-alpha-1", project_id="proj-alpha")
+
+        snap = await mem_store.get(cid)
+        with pytest.raises(ValueError, match="resurrect"):
+            await mem_store.save({
+                "tool_call_id": cid,
+                "task_id": "task-alpha-1",
+                "project_id": "proj-alpha",
+                "session_id": "sess-1",
+                "tool_name": "bash",
+                "status": "PENDING",
+            })
+        assert await mem_store.get(cid) == snap
+
+    # Duplicate ID with different project/task/session/tool must fail closed without mutation
+    await mem_store.save({
+        "tool_call_id": "call-mem-pending",
+        "task_id": "task-alpha-1",
+        "project_id": "proj-alpha",
+        "session_id": "sess-1",
+        "tool_name": "write_file",
+        "reason": "v1",
+    })
+    orig = await mem_store.get("call-mem-pending")
+    assert orig is not None
+
+    for bad_override in (
+        {"project_id": "proj-beta"},
+        {"task_id": "task-alpha-2"},
+        {"session_id": "sess-2"},
+        {"tool_name": "delete_path"},
+    ):
+        payload = {
+            "tool_call_id": "call-mem-pending",
+            "task_id": "task-alpha-1",
+            "project_id": "proj-alpha",
+            "session_id": "sess-1",
+            "tool_name": "write_file",
+            "reason": "tampered",
+            **bad_override,
+        }
+        with pytest.raises(ValueError):
+            await mem_store.save(payload)
+        assert await mem_store.get("call-mem-pending") == orig
+
+    # Legitimate idempotent PENDING re-save preserves created_at and expires_at
+    await asyncio.sleep(0.02)
+    await mem_store.save({
+        "tool_call_id": "call-mem-pending",
+        "task_id": "task-alpha-1",
+        "project_id": "proj-alpha",
+        "session_id": "sess-1",
+        "tool_name": "write_file",
+        "reason": "v2",
+        "expires_at": (datetime.now(UTC) + timedelta(days=30)).isoformat(),
+    })
+    updated = await mem_store.get("call-mem-pending")
+    assert updated is not None
+    assert updated["created_at"] == orig["created_at"]
+    assert updated["expires_at"] == orig["expires_at"]
+    assert updated["reason"] == "v2"
+
+    # Concurrent conflicting registration on InMemoryPendingApprovalStore
+    outcomes = await asyncio.gather(
+        mem_store.save({"tool_call_id": "call-mem-race", "task_id": "task-1", "project_id": "proj-alpha", "tool_name": "bash"}),
+        mem_store.save({"tool_call_id": "call-mem-race", "task_id": "task-2", "project_id": "proj-alpha", "tool_name": "bash"}),
+        return_exceptions=True,
+    )
+    assert sum(1 for r in outcomes if r is None) == 1
+    assert sum(1 for r in outcomes if isinstance(r, ValueError)) == 1
+
+
+@pytest.mark.asyncio
+async def test_sec_21_f3_control_plane_caller_blocks_cross_task_reassignment(tmp_path: Path) -> None:
+    """F3 reachable caller test: register_pending_approval cannot silently reassign an existing approval to another task."""
+    env = await _setup_two_project_control_plane(tmp_path)
+    sqlite_approvals = SqlitePendingApprovalStore(env["db_path"])
+    await sqlite_approvals.initialize()
+    cp = MyAgentControlPlane(
+        task_store=env["tasks"],
+        task_service=env["task_service"],
+        plan_store=env["plans"],
+        plan_service=PlanService(plan_store=env["plans"], task_store=env["tasks"]),
+        decision_service=env["decision_service"],
+        approval_store=sqlite_approvals,
+    )
+
+    await cp.register_pending_approval(
+        tool_call_id="call-cp-shared",
+        tool_name="run_command",
+        arguments={"cmd": "ls"},
+        reason="task-alpha-1 op",
+        task_id="task-alpha-1",
+    )
+    with pytest.raises(ValueError, match="task"):
+        await cp.register_pending_approval(
+            tool_call_id="call-cp-shared",
+            tool_name="run_command",
+            arguments={"cmd": "rm -rf"},
+            reason="reassigned op",
+            task_id="task-alpha-2",
+        )
+    stored = await sqlite_approvals.get("call-cp-shared")
+    assert stored is not None
+    assert stored["task_id"] == "task-alpha-1"
+    assert stored["reason"] == "task-alpha-1 op"
+
+
+@pytest.mark.asyncio
+async def test_sec_22_pending_payload_arguments_and_identity_immutable_parity(tmp_path: Path) -> None:
+    """Residual finding: Duplicate PENDING registration cannot change arguments or adopt/omit identity fields in InMemory or SQLite."""
+    sqlite_store = SqlitePendingApprovalStore(tmp_path / "payload_parity.db")
+    await sqlite_store.initialize()
+    mem_store = InMemoryPendingApprovalStore()
+
+    for label, store in (("sqlite", sqlite_store), ("memory", mem_store)):
+        cid = f"call-{label}-payload"
+        await store.save({
+            "tool_call_id": cid,
+            "task_id": "task-alpha-1",
+            "project_id": "proj-alpha",
+            "session_id": "sess-1",
+            "tool_name": "write_file",
+            "arguments": {"path": "safe.txt", "content": "ok"},
+            "reason": "v1",
+        })
+        orig = await store.get(cid)
+        assert orig is not None
+
+        # 1. Substituted arguments must fail closed without mutating record or TTL
+        for bad_args in (
+            {"path": "/etc/passwd", "content": "pwn"},
+            {"path": "safe.txt", "content": "modified"},
+            {},
+        ):
+            with pytest.raises(ValueError, match="arguments"):
+                await store.save({
+                    "tool_call_id": cid,
+                    "task_id": "task-alpha-1",
+                    "project_id": "proj-alpha",
+                    "session_id": "sess-1",
+                    "tool_name": "write_file",
+                    "arguments": bad_args,
+                    "reason": "v1",
+                })
+            assert await store.get(cid) == orig
+
+        # 2. Omitted identity field (e.g. missing project_id or session_id on scoped row) must fail closed
+        for omitted_payload in (
+            {"tool_call_id": cid, "task_id": "task-alpha-1", "session_id": "sess-1", "tool_name": "write_file", "arguments": {"path": "safe.txt", "content": "ok"}},
+            {"tool_call_id": cid, "task_id": "task-alpha-1", "project_id": "proj-alpha", "tool_name": "write_file", "arguments": {"path": "safe.txt", "content": "ok"}},
+        ):
+            with pytest.raises(ValueError):
+                await store.save(omitted_payload)
+            assert await store.get(cid) == orig
+
+        # 3. Legacy unowned missing project_id/session_id cannot silently adopt scope
+        legacy_cid = f"call-{label}-legacy-id"
+        await store.save({
+            "tool_call_id": legacy_cid,
+            "task_id": "task-alpha-1",
+            "tool_name": "read_file",
+            "arguments": {"path": "a.py"},
+        })
+        with pytest.raises(ValueError):
+            await store.save({
+                "tool_call_id": legacy_cid,
+                "task_id": "task-alpha-1",
+                "project_id": "proj-alpha",
+                "tool_name": "read_file",
+                "arguments": {"path": "a.py"},
+            })
+        legacy_after = await store.get(legacy_cid)
+        assert legacy_after is not None and legacy_after["project_id"] is None
+
+        # 4. Legitimate idempotent re-save with identical identity & arguments preserves TTL
+        await asyncio.sleep(0.02)
+        await store.save({
+            "tool_call_id": cid,
+            "task_id": "task-alpha-1",
+            "project_id": "proj-alpha",
+            "session_id": "sess-1",
+            "tool_name": "write_file",
+            "arguments": {"content": "ok", "path": "safe.txt"},
+            "reason": "v2",
+        })
+        updated = await store.get(cid)
+        assert updated is not None
+        assert updated["created_at"] == orig["created_at"]
+        assert updated["expires_at"] == orig["expires_at"]
+        assert updated["arguments"] == {"path": "safe.txt", "content": "ok"}
+        assert updated["reason"] == "v2"

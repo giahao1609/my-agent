@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import copy
+import json
 from collections.abc import Mapping
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 import inspect
 import uuid
 from typing import TYPE_CHECKING, Any, Protocol
@@ -37,6 +39,23 @@ from .task_store import TaskStore
 
 
 DEFAULT_APPROVAL_MAX_AGE_SECONDS: float = 86400.0
+
+
+def _normalize_optional_id(value: Any) -> str | None:
+    if value is None:
+        return None
+    text = value.strip() if isinstance(value, str) else str(value).strip()
+    return text or None
+
+
+def _canonical_arguments_json(arguments: Any) -> str:
+    if arguments is None:
+        normalized: dict[str, Any] = {}
+    elif isinstance(arguments, Mapping):
+        normalized = dict(arguments)
+    else:
+        raise ValueError("approval arguments must be a mapping.")
+    return json.dumps(normalized, sort_keys=True)
 
 
 def _is_approval_expired(
@@ -115,21 +134,103 @@ class InMemoryPendingApprovalStore:
 
     async def save(self, approval: dict[str, Any]) -> None:
         async with self._lock:
-            record = dict(approval)
-            record.setdefault("status", "PENDING")
-            record.setdefault("created_at", datetime.now(UTC).isoformat())
-            self._store[record["tool_call_id"]] = record
+            now_dt = datetime.now(UTC)
+            tool_call_id = approval["tool_call_id"]
+            incoming_session = _normalize_optional_id(approval.get("session_id"))
+            incoming_project = _normalize_optional_id(approval.get("project_id"))
+            incoming_tool = _normalize_optional_id(approval.get("tool_name"))
+            incoming_task = _normalize_optional_id(approval.get("task_id"))
+            existing = self._store.get(tool_call_id)
+
+            if existing is not None:
+                for field, label, incoming_val in (
+                    ("session_id", "sessions", incoming_session),
+                    ("project_id", "projects", incoming_project),
+                    ("task_id", "tasks", incoming_task),
+                    ("tool_name", "tool_name", incoming_tool),
+                ):
+                    existing_val = _normalize_optional_id(existing.get(field))
+                    if existing_val != incoming_val:
+                        if existing_val is None:
+                            raise ValueError(
+                                f"Cannot assign {field} '{incoming_val}' to existing approval "
+                                f"{tool_call_id} with missing {field} ownership"
+                            )
+                        if incoming_val is None:
+                            raise ValueError(
+                                f"Cannot overwrite {field}-owned approval {tool_call_id} without "
+                                f"matching {field} (existing: {existing_val})"
+                            )
+                        raise ValueError(
+                            f"tool_call_id collision across {label}: {tool_call_id} "
+                            f"({existing_val} != {incoming_val})"
+                        )
+
+                existing_status = existing.get("status", "PENDING")
+                is_curr_expired = existing_status == "EXPIRED" or (
+                    existing_status == "PENDING" and self.is_expired(existing, now_dt)
+                )
+                if existing_status in {"APPROVED", "REJECTED", "EXPIRED"} or is_curr_expired:
+                    term_reason = (
+                        "EXPIRED"
+                        if existing_status == "PENDING" and is_curr_expired
+                        else existing_status
+                    )
+                    raise ValueError(
+                        f"Cannot resurrect terminal/expired approval {tool_call_id} "
+                        f"(current status: {term_reason})"
+                    )
+                if approval.get("status", "PENDING") != "PENDING":
+                    raise ValueError(
+                        f"Cannot transition approval {tool_call_id} via save(); use claim_and_resolve()"
+                    )
+
+                if "arguments" in approval:
+                    existing_args_json = _canonical_arguments_json(existing.get("arguments"))
+                    incoming_args_json = _canonical_arguments_json(approval.get("arguments"))
+                    if existing_args_json != incoming_args_json:
+                        raise ValueError(
+                            f"Cannot modify arguments of existing PENDING approval {tool_call_id}"
+                        )
+
+                for mutable_field in ("reason", "risk_explanation", "prompt"):
+                    if mutable_field in approval:
+                        existing[mutable_field] = approval[mutable_field]
+                return
+
+            created_at = approval.get("created_at") or now_dt.isoformat()
+            expires_at = approval.get("expires_at")
+            if not expires_at:
+                try:
+                    c_dt = datetime.fromisoformat(str(created_at))
+                    if c_dt.tzinfo is None:
+                        c_dt = c_dt.replace(tzinfo=UTC)
+                except (ValueError, TypeError):
+                    c_dt = now_dt
+                expires_at = (c_dt + timedelta(seconds=self._default_max_age_seconds)).isoformat()
+
+            record = copy.deepcopy(approval)
+            record["tool_call_id"] = tool_call_id
+            record["task_id"] = incoming_task
+            record["session_id"] = incoming_session
+            record["project_id"] = incoming_project
+            record["tool_name"] = incoming_tool or ""
+            record["arguments"] = copy.deepcopy(approval.get("arguments") or {})
+            record["status"] = approval.get("status", "PENDING")
+            record["created_at"] = created_at
+            record["expires_at"] = expires_at
+            self._store[tool_call_id] = record
 
     async def get(self, tool_call_id: str) -> dict[str, Any] | None:
         async with self._lock:
             rec = self._store.get(tool_call_id)
-            return dict(rec) if rec is not None else None
+            return copy.deepcopy(rec) if rec is not None else None
 
     async def list_by_task(self, task_id: str, *, active_only: bool = False) -> list[dict[str, Any]]:
         async with self._lock:
             now_dt = datetime.now(UTC)
             matches = [
-                dict(app)
+                copy.deepcopy(app)
                 for app in self._store.values()
                 if isinstance(app.get("task_id"), str) and app.get("task_id") == task_id
             ]
@@ -143,7 +244,7 @@ class InMemoryPendingApprovalStore:
 
     async def list_all(self) -> list[dict[str, Any]]:
         async with self._lock:
-            return [dict(app) for app in self._store.values()]
+            return [copy.deepcopy(app) for app in self._store.values()]
 
     async def delete(self, tool_call_id: str) -> dict[str, Any] | None:
         async with self._lock:
@@ -182,23 +283,23 @@ class InMemoryPendingApprovalStore:
             now_dt = datetime.now(UTC)
             now_iso = now_dt.isoformat()
             curr_status = rec.get("status", "PENDING")
-            if self.is_expired(rec, now_dt):
-                if curr_status != "EXPIRED":
-                    rec["status"] = "EXPIRED"
-                    rec["resolved_at"] = now_iso
-                    rec["resolution_note"] = "Approval TTL expired prior to execution"
-                raise PermissionError(
-                    f"Approval for tool call {tool_call_id} has expired (TTL elapsed)"
-                )
-            if curr_status != "PENDING":
+            # Terminal state check MUST run before TTL expiration so terminal records stay immutable.
+            if curr_status in {"APPROVED", "REJECTED", "EXPIRED"} or curr_status != "PENDING":
                 raise ValueError(
                     f"Approval for tool call {tool_call_id} is in non-pending state: {curr_status}"
+                )
+            if self.is_expired(rec, now_dt):
+                rec["status"] = "EXPIRED"
+                rec["resolved_at"] = now_iso
+                rec["resolution_note"] = "Approval TTL expired prior to execution"
+                raise PermissionError(
+                    f"Approval for tool call {tool_call_id} has expired (TTL elapsed)"
                 )
 
             rec["status"] = status
             rec["resolved_at"] = now_iso
             rec["resolution_note"] = note
-            return dict(rec)
+            return copy.deepcopy(rec)
 
 
 class MyAgentControlPlane:
@@ -607,12 +708,12 @@ class MyAgentControlPlane:
             raise ValueError(f"Approval project mismatch: {existing.get('project_id')} != {project_id}")
         if task_id and existing.get("task_id") != task_id:
             raise ValueError(f"Approval task mismatch: {existing.get('task_id')} != {task_id}")
-        if _is_approval_expired(existing):
-            raise PermissionError(f"Approval for tool call {call_id} has expired (TTL elapsed)")
         if existing.get("status", "PENDING") != "PENDING":
             raise ValueError(
                 f"Approval for tool call {call_id} is in non-pending state: {existing.get('status')}"
             )
+        if _is_approval_expired(existing):
+            raise PermissionError(f"Approval for tool call {call_id} has expired (TTL elapsed)")
         updated = {
             **existing,
             "status": target_status,
