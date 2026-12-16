@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import copy
+import hashlib
+import hmac
+import inspect
 import json
 from collections.abc import AsyncIterator, Mapping
 from dataclasses import replace
@@ -8,6 +12,33 @@ from typing import Any
 from core.context import ExecutionContext
 from core.events import AgentEvent, EventType
 from core.orchestrator import Orchestrator
+
+
+def _canonical_args_json(arguments: Mapping[str, object]) -> str:
+    return json.dumps(dict(arguments), sort_keys=True)
+
+
+def _bound_operation_signature(
+    tool_name: str,
+    arguments: Mapping[str, object],
+    context: ExecutionContext,
+) -> tuple[str, str, str | None, str | None]:
+    return (
+        tool_name,
+        _canonical_args_json(arguments),
+        getattr(context, "project_id", None),
+        getattr(context, "task_id", None),
+    )
+
+
+def _canonical_payload_digest(
+    tool_name: str,
+    arguments: Mapping[str, object],
+    context: ExecutionContext,
+) -> str:
+    sig = _bound_operation_signature(tool_name, arguments, context)
+    serialized = json.dumps(sig, sort_keys=True)
+    return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
 
 
 class CoderAgent:
@@ -23,6 +54,8 @@ class CoderAgent:
             tuple[str, str],
             tuple[str, Mapping[str, object], ExecutionContext],
         ] = {}
+        self._pending_arg_digests: dict[tuple[str, str], str] = {}
+        self._resolving_keys: set[tuple[str, str]] = set()
 
     async def run(
         self,
@@ -118,11 +151,20 @@ class CoderAgent:
                 raise TypeError("tool_use arguments must be a mapping")
 
             try:
-                result = await self._orchestrator.execute_tool(
-                    tool_name,
-                    arguments,
-                    session_context,
-                )
+                exec_params = inspect.signature(self._orchestrator.execute_tool).parameters
+                if "publish_waiting_approval" in exec_params:
+                    result = await self._orchestrator.execute_tool(
+                        tool_name,
+                        arguments,
+                        session_context,
+                        publish_waiting_approval=False,
+                    )
+                else:
+                    result = await self._orchestrator.execute_tool(
+                        tool_name,
+                        arguments,
+                        session_context,
+                    )
             except Exception as exc:  # noqa: BLE001
                 result = {
                     "status": "error",
@@ -131,11 +173,38 @@ class CoderAgent:
                 }
 
             if result.get("status") == "approval_required":
-                self._pending_approvals[(session_id, tool_call_id)] = (
-                    tool_name,
-                    dict(arguments),
-                    session_context,
-                )
+                cache_key = (session_id, tool_call_id)
+                existing_cached = self._pending_approvals.get(cache_key)
+                if existing_cached is not None:
+                    if _bound_operation_signature(*existing_cached) != _bound_operation_signature(
+                        tool_name,
+                        arguments,
+                        session_context,
+                    ):
+                        raise ValueError(
+                            f"Duplicate pending approval for tool_call_id '{tool_call_id}' "
+                            "with incompatible operation or scope"
+                        )
+
+                raw_args_copy = copy.deepcopy(dict(arguments))
+                # Serialize and digest before any side effect so a non-JSON argument
+                # cannot leave a half-registered approval behind.
+                digest: str | None = None
+                try:
+                    if "[REDACTED_" not in _canonical_args_json(raw_args_copy):
+                        digest = _canonical_payload_digest(
+                            tool_name,
+                            raw_args_copy,
+                            session_context,
+                        )
+                except (TypeError, ValueError) as exc:
+                    result = {
+                        "status": "error",
+                        "error_type": type(exc).__name__,
+                        "message": "tool arguments are not JSON-serializable",
+                    }
+
+            if result.get("status") == "approval_required":
                 if self._approval_store is not None:
                     approval_rec = {
                         "tool_call_id": tool_call_id,
@@ -143,7 +212,7 @@ class CoderAgent:
                         "task_id": session_context.task_id,
                         "project_id": getattr(session_context, "project_id", None),
                         "tool_name": tool_name,
-                        "arguments": dict(arguments),
+                        "arguments": copy.deepcopy(raw_args_copy),
                         "reason": result.get("reason", ""),
                         "risk_explanation": result.get("risk_explanation", ""),
                         "prompt": result.get("prompt", "May MyAgent perform this sensitive action?"),
@@ -153,6 +222,18 @@ class CoderAgent:
                         await self._approval_store.save(approval_rec)
                     elif hasattr(self._approval_store, "_save_sync"):
                         self._approval_store._save_sync(approval_rec)
+
+                if existing_cached is None:
+                    self._pending_approvals[cache_key] = (
+                        tool_name,
+                        raw_args_copy,
+                        session_context,
+                    )
+                    if digest is not None:
+                        self._pending_arg_digests[cache_key] = digest
+
+                if hasattr(self._orchestrator, "publish_waiting_approval"):
+                    await self._orchestrator.publish_waiting_approval(session_id)
 
             event_type = (
                 EventType.TOOL_CONFIRM
@@ -243,7 +324,7 @@ class CoderAgent:
                     arguments = rec.get("arguments", {})
                     pending[tool_call_id] = (
                         name,
-                        dict(arguments) if isinstance(arguments, Mapping) else {},
+                        copy.deepcopy(dict(arguments)) if isinstance(arguments, Mapping) else {},
                         session_context,
                     )
                 else:
@@ -316,7 +397,7 @@ class CoderAgent:
 
             legacy_pending[tool_call_id] = (
                 name,
-                dict(arguments),
+                copy.deepcopy(dict(arguments)),
                 session_context,
             )
 
@@ -341,11 +422,123 @@ class CoderAgent:
         for key in tuple(self._pending_approvals):
             if key[0] == session_id:
                 self._pending_approvals.pop(key)
+        for key in tuple(self._pending_arg_digests):
+            if key[0] == session_id:
+                self._pending_arg_digests.pop(key)
 
         for tool_call_id, value in pending.items():
-            self._pending_approvals[(session_id, tool_call_id)] = value
+            cache_key = (session_id, tool_call_id)
+            self._pending_approvals[cache_key] = value
+            if "[REDACTED_" not in _canonical_args_json(value[1]):
+                self._pending_arg_digests[cache_key] = _canonical_payload_digest(*value)
 
         return tuple(pending)
+
+    @staticmethod
+    def _verify_store_record_binding(
+        tool_call_id: str,
+        tool_name: str,
+        arguments: Mapping[str, object],
+        store_rec: Mapping[str, Any],
+        *,
+        has_verified_digest: bool,
+        require_executable_payload: bool = True,
+        expected_task_id: str | None = None,
+    ) -> None:
+        stored_tool = store_rec.get("tool_name")
+        if stored_tool and stored_tool != tool_name:
+            raise ValueError(
+                f"Approval execution mismatch for {tool_call_id}: "
+                f"tool '{stored_tool}' != '{tool_name}'"
+            )
+        stored_task = store_rec.get("task_id")
+        if expected_task_id and stored_task and stored_task != expected_task_id:
+            raise ValueError(
+                f"Approval execution mismatch for {tool_call_id}: task scope differs"
+            )
+        cached_json = _canonical_args_json(arguments)
+        stored_args = store_rec.get("arguments")
+        if "[REDACTED_" in cached_json:
+            if require_executable_payload:
+                raise ValueError(
+                    f"Approval execution failed closed for {tool_call_id}: "
+                    "trustworthy original raw arguments are missing (redacted placeholder)"
+                )
+            # When explicitly rejecting (approved=False) an unrecoverable redacted approval,
+            # still enforce structural/unredacted field consistency before marking REJECTED.
+            if isinstance(stored_args, Mapping):
+                stored_json = _canonical_args_json(stored_args)
+                if stored_json != cached_json:
+                    raise ValueError(
+                        f"Approval rejection payload mismatch for {tool_call_id}"
+                    )
+            return
+        if not isinstance(stored_args, Mapping):
+            return
+        stored_json = _canonical_args_json(stored_args)
+        if "[REDACTED_" in stored_json:
+            # Never treat SecretRedactor equivalence as proof of raw payload equality:
+            # require the SHA-256 raw operation digest captured at registration time,
+            # plus exact match on keys and every unredacted field stored in SQLite.
+            if require_executable_payload and not has_verified_digest:
+                raise ValueError(
+                    f"Approval execution payload unverifiable for redacted record {tool_call_id}"
+                )
+            if set(arguments.keys()) != set(stored_args.keys()):
+                raise ValueError(
+                    f"Approval execution payload key mismatch for {tool_call_id}"
+                )
+            for key_name, stored_val in stored_args.items():
+                stored_val_json = json.dumps(stored_val, sort_keys=True)
+                if "[REDACTED_" not in stored_val_json:
+                    cached_val_json = json.dumps(arguments.get(key_name), sort_keys=True)
+                    if cached_val_json != stored_val_json:
+                        raise ValueError(
+                            f"Approval execution payload mismatch for {tool_call_id}"
+                        )
+        elif cached_json != stored_json:
+            raise ValueError(
+                f"Approval execution payload mismatch for {tool_call_id}"
+            )
+
+    async def _close_claimed_without_execution(
+        self,
+        session_id: str,
+        tool_call_id: str,
+        context: ExecutionContext,
+        *,
+        approved: bool,
+        submit_result: bool,
+        error: Exception,
+    ) -> None:
+        """Settle an approval that was claimed but failed post-claim verification.
+
+        The row is already terminal, so the call cannot be retried. Record that it never
+        executed and, when this agent owns the session hand-off, report the failure so the
+        session does not stay in WAITING_APPROVAL.
+        """
+        result: dict[str, object] = {
+            "status": "error",
+            "error_type": type(error).__name__,
+            "message": str(error),
+        }
+        if (
+            approved
+            and self._approval_store is not None
+            and hasattr(self._approval_store, "record_execution")
+        ):
+            await self._approval_store.record_execution(
+                tool_call_id,
+                execution_success=False,
+                result=result,
+            )
+        if submit_result:
+            await self._orchestrator.submit_tool_result(
+                session_id,
+                tool_call_id,
+                result,
+                context,
+            )
 
     async def resolve_tool_approval(
         self,
@@ -356,48 +549,104 @@ class CoderAgent:
         submit_result: bool = True,
     ) -> AgentEvent:
         key = (session_id, tool_call_id)
-        try:
-            tool_name, arguments, context = self._pending_approvals.pop(key)
-        except KeyError as exc:
-            raise KeyError(
-                f"no pending approval for tool call: {tool_call_id}"
-            ) from exc
+        if key in self._resolving_keys or key not in self._pending_approvals:
+            raise KeyError(f"no pending approval for tool call: {tool_call_id}")
 
-        # Pre-execution durable state validation, atomic claim & TTL enforcement
-        if self._approval_store is not None:
-            new_status = "APPROVED" if approved else "REJECTED"
-            note = f"Resolved with approved={approved}"
-            context_project_id = getattr(context, "project_id", None)
-            if hasattr(self._approval_store, "claim_and_resolve"):
-                await self._approval_store.claim_and_resolve(
-                    tool_call_id,
-                    status=new_status,
-                    session_id=session_id,
-                    project_id=context_project_id,
-                    note=note,
-                )
-            elif hasattr(self._approval_store, "resolve"):
-                await self._approval_store.resolve(
-                    tool_call_id,
-                    status=new_status,
-                    session_id=session_id,
-                    project_id=context_project_id,
-                    note=note,
-                )
-            elif hasattr(self._approval_store, "_resolve_sync"):
-                self._approval_store._resolve_sync(
-                    tool_call_id,
-                    status=new_status,
-                    session_id=session_id,
-                    project_id=context_project_id,
-                    note=note,
-                )
+        self._resolving_keys.add(key)
+        try:
+            tool_name, arguments, context = self._pending_approvals[key]
+            expected_digest = self._pending_arg_digests.get(key)
+            has_verified_digest = expected_digest is not None
+            # A tampered cache entry must stay rejectable, so the digest gates execution only.
+            if approved and expected_digest is not None:
+                actual_digest = _canonical_payload_digest(tool_name, arguments, context)
+                if not hmac.compare_digest(actual_digest, expected_digest):
+                    raise ValueError(
+                        f"Approval execution digest mismatch for {tool_call_id}"
+                    )
+
+            # Pre-claim binding check BEFORE claim_and_resolve() mutates durable store
+            if self._approval_store is not None:
+                pre_rec: Mapping[str, Any] | None = None
+                if hasattr(self._approval_store, "get"):
+                    pre_rec = await self._approval_store.get(tool_call_id)
+                elif hasattr(self._approval_store, "_get_sync"):
+                    pre_rec = self._approval_store._get_sync(tool_call_id)
+                if isinstance(pre_rec, Mapping):
+                    self._verify_store_record_binding(
+                        tool_call_id,
+                        tool_name,
+                        arguments,
+                        pre_rec,
+                        has_verified_digest=has_verified_digest,
+                        require_executable_payload=approved,
+                        expected_task_id=getattr(context, "task_id", None),
+                    )
+
+            # The cache entry stays until the durable claim succeeds, so a failed or
+            # interrupted claim leaves the approval retryable instead of lost.
+            resolved_rec: Mapping[str, Any] | None = None
+            if self._approval_store is not None:
+                new_status = "APPROVED" if approved else "REJECTED"
+                note = f"Resolved with approved={approved}"
+                context_project_id = getattr(context, "project_id", None)
+                if hasattr(self._approval_store, "claim_and_resolve"):
+                    resolved_rec = await self._approval_store.claim_and_resolve(
+                        tool_call_id,
+                        status=new_status,
+                        session_id=session_id,
+                        project_id=context_project_id,
+                        note=note,
+                    )
+                elif hasattr(self._approval_store, "resolve"):
+                    resolved_rec = await self._approval_store.resolve(
+                        tool_call_id,
+                        status=new_status,
+                        session_id=session_id,
+                        project_id=context_project_id,
+                        note=note,
+                    )
+                elif hasattr(self._approval_store, "_resolve_sync"):
+                    resolved_rec = self._approval_store._resolve_sync(
+                        tool_call_id,
+                        status=new_status,
+                        session_id=session_id,
+                        project_id=context_project_id,
+                        note=note,
+                    )
+
+            self._pending_approvals.pop(key, None)
+            self._pending_arg_digests.pop(key, None)
+
+            if isinstance(resolved_rec, Mapping):
+                try:
+                    self._verify_store_record_binding(
+                        tool_call_id,
+                        tool_name,
+                        arguments,
+                        resolved_rec,
+                        has_verified_digest=has_verified_digest,
+                        require_executable_payload=approved,
+                        expected_task_id=getattr(context, "task_id", None),
+                    )
+                except ValueError as exc:
+                    await self._close_claimed_without_execution(
+                        session_id,
+                        tool_call_id,
+                        context,
+                        approved=approved,
+                        submit_result=submit_result,
+                        error=exc,
+                    )
+                    raise
+        finally:
+            self._resolving_keys.discard(key)
 
         if approved:
             try:
                 result = await self._orchestrator.execute_tool(
                     tool_name,
-                    arguments,
+                    copy.deepcopy(dict(arguments)),
                     context,
                     approved=True,
                 )

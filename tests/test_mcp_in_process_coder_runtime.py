@@ -1060,3 +1060,186 @@ async def test_in_process_destructive_tool_waits_for_approval_then_continues(
     assert history[-1].content == (
         "Deletion completed after approval."
     )
+
+
+@pytest.mark.asyncio
+async def test_waiting_approval_only_published_after_approval_store_and_cache_ready(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    """Deterministic race reproduction: WAITING_APPROVAL must NOT become observable until store save and pending cache succeed."""
+    from collections.abc import Mapping, Sequence
+
+    from agents.coder_runtime_worker import CoderRuntimeWorker
+    from agents.coder_stack import build_coder_agent_stack
+    from core.context import ExecutionContext
+    from core.model import ExecutionTarget, ModelMessage, ModelToolCall, ModelTurn
+    from core.project import ProjectRecord
+    from core.session import SessionState
+    from core.tools import ToolDefinition, ToolPermission
+    from persistence.sqlite_conversation_store import SQLiteConversationStore
+    from persistence.sqlite_pending_approval_store import SqlitePendingApprovalStore
+
+    save_started = asyncio.Event()
+    allow_save = asyncio.Event()
+    fail_save = False
+
+    class GatedApprovalStore(SqlitePendingApprovalStore):
+        async def save(self, approval: dict) -> None:
+            save_started.set()
+            await allow_save.wait()
+            if fail_save:
+                raise RuntimeError("Injected approval store failure")
+            await super().save(approval)
+
+    database_path = tmp_path / "sync_gate.db"
+    gated_store = GatedApprovalStore(database_path)
+    stack = await build_coder_agent_stack(database_path, approval_store=gated_store)
+    conversation_store = SQLiteConversationStore(database_path)
+    await conversation_store.initialize()
+
+    project = ProjectRecord(project_id="demo", name="Demo", workspace_path=str(tmp_path))
+    tool_calls: list[dict[str, object]] = []
+
+    async def destructive_action(
+        context: ExecutionContext,
+        arguments: Mapping[str, object],
+    ) -> Mapping[str, object]:
+        tool_calls.append(dict(arguments))
+        return {"status": "ok", "deleted": True}
+
+    stack.tool_registry.register(
+        ToolDefinition(
+            name="delete_value",
+            description="Delete a test value.",
+            input_schema={"type": "object", "properties": {"value": {"type": "integer"}}, "required": ["value"]},
+            handler=destructive_action,
+            permissions=frozenset({ToolPermission.DESTRUCTIVE}),
+        )
+    )
+
+    class OneShotModel:
+        def __init__(self) -> None:
+            self.session_calls: dict[str, int] = {}
+
+        async def generate(
+            self,
+            messages: Sequence[ModelMessage],
+            tools: Sequence[Mapping[str, object]],
+            context: ExecutionContext,
+            *,
+            target: ExecutionTarget | None = None,
+        ) -> ModelTurn:
+            sid = str(context.session_id or "")
+            count = self.session_calls.get(sid, 0) + 1
+            self.session_calls[sid] = count
+            if count == 1:
+                idx = len(self.session_calls)
+                return ModelTurn(
+                    tool_calls=(
+                        ModelToolCall(
+                            tool_call_id=f"call-sync-{idx}",
+                            name="delete_value",
+                            arguments={"value": 77},
+                        ),
+                    )
+                )
+            return ModelTurn(text="Done.", stop=True)
+
+    worker = CoderRuntimeWorker(runtime=stack.runtime, model=OneShotModel(), tools=stack.tool_registry)
+
+    async def fake_initialize() -> None:
+        return None
+
+    async def fake_resolve_project(project_id: str | None = None):
+        return project
+
+    async def fake_get_coder_stack():
+        return stack
+
+    async def fake_get_model_composition():
+        return SimpleNamespace(coder_worker=worker)
+
+    monkeypatch.setattr(server, "settings", SimpleNamespace(coder_runtime_mode=CoderRuntimeMode.IN_PROCESS))
+    monkeypatch.setattr(server, "conversations", conversation_store)
+    monkeypatch.setattr(server, "_initialize", fake_initialize)
+    monkeypatch.setattr(server, "_resolve_project", fake_resolve_project)
+    monkeypatch.setattr(server, "_get_coder_stack", fake_get_coder_stack)
+    monkeypatch.setattr(server, "_get_model_composition", fake_get_model_composition)
+    monkeypatch.setattr(server, "_coder_tasks", {})
+    monkeypatch.setattr(server, "_coder_worker_tasks", {})
+    monkeypatch.setattr(server, "_coder_worker_failures", {}, raising=False)
+
+    started = await server.start_coder_session("Delete 77", project_id="demo")
+    session_id = str(started["session_id"])
+
+    # Wait deterministically until CoderAgent reaches approval_store.save()
+    await asyncio.wait_for(save_started.wait(), timeout=2.0)
+
+    # While save() is in progress, WAITING_APPROVAL MUST NOT be observable yet!
+    mid_session = await stack.session_store.get(session_id)
+    assert mid_session is not None
+    assert mid_session.state is SessionState.RUNNING
+
+    # Early approval request fails closed cleanly with zero tool execution
+    with pytest.raises(KeyError, match="no pending approval"):
+        await server.resolve_coder_approval(session_id=session_id, tool_call_id="call-sync-1", approved=True)
+    assert tool_calls == []
+
+    # Release save() -> WAITING_APPROVAL becomes observable only AFTER store row & cache & digest exist
+    allow_save.set()
+    for _ in range(100):
+        ready_session = await stack.session_store.get(session_id)
+        if ready_session is not None and ready_session.state is SessionState.WAITING_APPROVAL:
+            break
+        await asyncio.sleep(0.01)
+    else:
+        pytest.fail("session never became WAITING_APPROVAL")
+
+    # Immediately upon observing WAITING_APPROVAL (with zero extra delay), BOTH durable store AND pending cache/digest must exist!
+    durable_rec = await gated_store.get("call-sync-1")
+    assert durable_rec is not None and durable_rec["status"] == "PENDING"
+    assert (session_id, "call-sync-1") in stack.agent._pending_approvals
+    assert (session_id, "call-sync-1") in stack.agent._pending_arg_digests
+    coder_task1 = server._coder_tasks.get(session_id)
+    worker_task1 = server._coder_worker_tasks.get(session_id)
+
+    # Concurrent approval resolution executes tool exactly once
+    outcomes = await asyncio.gather(
+        server.resolve_coder_approval(session_id=session_id, tool_call_id="call-sync-1", approved=True),
+        server.resolve_coder_approval(session_id=session_id, tool_call_id="call-sync-1", approved=True),
+        return_exceptions=True,
+    )
+    ok_res = [r for r in outcomes if isinstance(r, dict) and r.get("status") == "approved"]
+    err_res = [r for r in outcomes if isinstance(r, Exception)]
+    assert len(ok_res) == 1 and len(err_res) == 1
+    assert tool_calls == [{"value": 77}]
+
+    if coder_task1 is not None:
+        await asyncio.wait_for(coder_task1, timeout=2.0)
+    if worker_task1 is not None:
+        await asyncio.wait_for(worker_task1, timeout=2.0)
+
+    # Second session where persistence FAILS must never expose WAITING_APPROVAL
+    fail_save = True
+    save_started.clear()
+    allow_save.set()
+    started2 = await server.start_coder_session("Fail save", project_id="demo")
+    sid2 = str(started2["session_id"])
+    coder_task2 = server._coder_tasks.get(sid2)
+    worker_task2 = server._coder_worker_tasks.get(sid2)
+    await asyncio.wait_for(save_started.wait(), timeout=2.0)
+    if coder_task2 is not None:
+        results2 = await asyncio.gather(
+            asyncio.wait_for(coder_task2, timeout=2.0),
+            return_exceptions=True,
+        )
+        assert len(results2) == 1 and isinstance(results2[0], RuntimeError)
+    if worker_task2 is not None and not worker_task2.done():
+        worker_task2.cancel()
+        await asyncio.gather(worker_task2, return_exceptions=True)
+    failed_session = await stack.session_store.get(sid2)
+    assert failed_session is not None and failed_session.state is not SessionState.WAITING_APPROVAL
+    assert await gated_store.get("call-sync-1") is not None  # prior row untouched
+    assert not any(k[0] == sid2 for k in stack.agent._pending_approvals)
+    assert tool_calls == [{"value": 77}]

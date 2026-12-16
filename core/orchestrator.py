@@ -250,6 +250,15 @@ class Orchestrator:
         )
         return tuple(records)
 
+    async def publish_waiting_approval(self, session_id: str) -> None:
+        session = self._sessions.get(session_id)
+        if (
+            session is not None
+            and session.state is SessionState.RUNNING
+        ):
+            session.transition(SessionState.WAITING_APPROVAL)
+            await self._persist_session(session)
+
     async def execute_tool(
         self,
         name: str,
@@ -257,6 +266,7 @@ class Orchestrator:
         context: ExecutionContext,
         *,
         approved: bool = False,
+        publish_waiting_approval: bool = True,
     ) -> ToolResult:
         result = await self._tools.execute(
             name,
@@ -266,16 +276,11 @@ class Orchestrator:
         )
 
         if (
-            result.get("status") == "approval_required"
+            publish_waiting_approval
+            and result.get("status") == "approval_required"
             and context.session_id is not None
         ):
-            session = self._sessions.get(context.session_id)
-            if (
-                session is not None
-                and session.state is SessionState.RUNNING
-            ):
-                session.transition(SessionState.WAITING_APPROVAL)
-                await self._persist_session(session)
+            await self.publish_waiting_approval(context.session_id)
 
         return result
 
