@@ -36,10 +36,9 @@ def _canonical_arguments_json(arguments: Any, *, redact: bool = False) -> str:
     if redact:
         try:
             from core.security_scanner import SecretRedactor
-            redacted = SecretRedactor.redact(raw_json)
-            return json.dumps(json.loads(redacted), sort_keys=True)
+            return SecretRedactor.redact_json(raw_json)
         except Exception:
-            return raw_json
+            return json.dumps({"redaction": "[REDACTED_SECRET]"})
     return raw_json
 
 
@@ -299,9 +298,11 @@ class SqlitePendingApprovalStore:
                 from core.security_scanner import SecretRedactor
                 reason = SecretRedactor.redact(reason)
                 risk_explanation = SecretRedactor.redact(risk_explanation)
-                arguments_json = SecretRedactor.redact(raw_args)
+                arguments_json = SecretRedactor.redact_json(raw_args)
             except Exception:
-                arguments_json = raw_args
+                reason = "[REDACTED_SECRET]"
+                risk_explanation = "[REDACTED_SECRET]"
+                arguments_json = json.dumps({"redaction": "[REDACTED_SECRET]"})
 
             conn.execute(
                 """
@@ -507,9 +508,9 @@ class SqlitePendingApprovalStore:
         raw_json = json.dumps(result or {"success": execution_success})
         try:
             from core.security_scanner import SecretRedactor
-            res_json = SecretRedactor.redact(raw_json)
+            res_json = SecretRedactor.redact_json(raw_json)
         except Exception:
-            res_json = raw_json
+            res_json = json.dumps({"redaction": "[REDACTED_SECRET]"})
         with self._connect() as conn:
             conn.execute(
                 """

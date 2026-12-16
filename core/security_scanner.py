@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import json
 import math
 import re
 import shutil
 from collections import Counter
 from collections.abc import Sequence
+from typing import Any
 from pathlib import Path
 
 from .handoff_contracts import SecurityFinding, SecurityReviewResult, SecuritySeverity
@@ -28,6 +30,15 @@ class SecretRedactor:
 
     PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         (re.compile(r"(?i)(api[_-]?key|secret[_-]?key|auth[_-]?token|password)\s*[:=]\s*['\"]([^'\"]+)['\"]"), r"\1='[REDACTED_SECRET]'"),
+        (
+            re.compile(
+                r'(?i)("(?:[a-z0-9_.-]*[_.-])?(?:api[_-]?key|secret[_-]?key|auth[_-]?token|access[_-]?token'
+                r'|refresh[_-]?token|client[_-]?secret|private[_-]?key|passw(?:or)?d|secret|token)"\s*:\s*)'
+                r'"(?:[^"\\]|\\.)+"'
+            ),
+            r'\1"[REDACTED_SECRET]"',
+        ),
+        (re.compile(r"(?i)\b(api[_-]?key|secret[_-]?key|auth[_-]?token|passw(?:or)?d)\s*=\s*([^\s'\"`,;&]{4,})"), r"\1=[REDACTED_SECRET]"),
         (re.compile(r"sk-ant-[a-zA-Z0-9_-]{20,}"), "[REDACTED_ANTHROPIC_KEY]"),
         (re.compile(r"sk-[a-zA-Z0-9_-]{20,}"), "[REDACTED_OPENAI_KEY]"),
         (re.compile(r"AKIA[0-9A-Z]{16}"), "[REDACTED_AWS_KEY]"),
@@ -46,12 +57,53 @@ class SecretRedactor:
         (re.compile(r"sbp_[a-zA-Z0-9]{40,}"), "[REDACTED_SUPABASE_KEY]"),
     )
 
+    SENSITIVE_KEY = re.compile(
+        r"(?i)(pass(?:word|wd)|secret|token(?!s\b)|api[_-]?key|access[_-]?key|private[_-]?key"
+        r"|authorization|credential)"
+    )
+    PLACEHOLDER = "[REDACTED_SECRET]"
+
     @classmethod
     def redact(cls, text: str) -> str:
         result = text
         for pattern, replacement in cls.PATTERNS:
             result = pattern.sub(replacement, result)
         return result
+
+    @classmethod
+    def redact_value(cls, value: Any) -> Any:
+        """Redacts a decoded JSON value: sensitive keys by name, every string by pattern."""
+        if isinstance(value, dict):
+            cleaned: dict[Any, Any] = {}
+            for key, item in value.items():
+                if (
+                    isinstance(key, str)
+                    and cls.SENSITIVE_KEY.search(key)
+                    and item is not None
+                    and not isinstance(item, bool)
+                ):
+                    typed = cls.redact(item) if isinstance(item, str) else item
+                    cleaned[key] = typed if typed != item else cls.PLACEHOLDER
+                else:
+                    cleaned[key] = cls.redact_value(item)
+            return cleaned
+        if isinstance(value, list):
+            return [cls.redact_value(item) for item in value]
+        if isinstance(value, str):
+            return cls.redact(value)
+        return value
+
+    @classmethod
+    def redact_json(cls, text: str) -> str:
+        """Redacts a JSON document without ever producing invalid JSON.
+
+        Text that is not valid JSON falls back to plain text redaction.
+        """
+        try:
+            decoded = json.loads(text)
+        except (TypeError, ValueError):
+            return cls.redact(text)
+        return json.dumps(cls.redact_value(decoded), sort_keys=True)
 
 
 class SecretDetectorAdapter:
