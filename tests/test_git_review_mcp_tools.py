@@ -95,10 +95,10 @@ async def test_fetch_pr_review_threads_mcp():
         text = compact["text"]
         assert "review_threads" not in compact
         assert "#555 src/main.py:10 [resolved] [outdated]" in text
-        assert "lead_dev (#555): Please fix this." in text
+        assert "lead_dev (#555, 2026-09-07): Please fix this." in text
         assert "@@ -8,3 +8,4 @@" not in text
-        assert "CHANGES_REQUESTED" in text
-        assert "LGTM after fix" in text
+        assert "[CHANGES_REQUESTED, 2026-09-07]" in text
+        assert "lead_dev (#2, 2026-09-08): LGTM after fix" in text
         assert "coverage 90%" not in text
 
         newer = await fetch_pr_review_threads(pull_number=123, since="2026-09-08T12:00:00Z")
