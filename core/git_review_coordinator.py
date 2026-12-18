@@ -358,7 +358,7 @@ class GitReviewCoordinator:
             out.append(f"- #{t.thread_id} {t.path or '?'}:{t.line or '?'}{flags}")
             for c in fresh:
                 body = self._clip(c.body).replace("\n", "\n      ")
-                out.append(f"    {c.author} (#{c.comment_id}): {body}")
+                out.append(f"    {c.author} (#{c.comment_id}, {c.created_at[:10]}): {body}")
         if not shown:
             out.append("(none)")
 
@@ -366,14 +366,14 @@ class GitReviewCoordinator:
         review_rows = [r for r in reviews if (r.get("body") or "").strip() and newer(r.get("submittedAt") or "")]
         for r in review_rows:
             author = (r.get("author") or {}).get("login", "ghost")
-            out.append(f"- {author} [{r.get('state')}]: {self._clip(r['body']).replace(chr(10), chr(10) + '    ')}")
+            out.append(f"- {author} [{r.get('state')}, {(r.get('submittedAt') or '')[:10]}]: {self._clip(r['body']).replace(chr(10), chr(10) + '    ')}")
         if not review_rows:
             out.append("(none)")
 
         out += ["", "## Comments"]
         comment_rows = [c for c in issue_comments if c.get("author_type") != "Bot" and newer(c.get("created_at", ""))]
         for c in comment_rows:
-            out.append(f"- {c['author']} (#{c['id']}): {self._clip(c['body']).replace(chr(10), chr(10) + '    ')}")
+            out.append(f"- {c['author']} (#{c['id']}, {c.get('created_at', '')[:10]}): {self._clip(c['body']).replace(chr(10), chr(10) + '    ')}")
         if not comment_rows:
             out.append("(none)")
         return "\n".join(out)
