@@ -62,20 +62,48 @@ async def test_fetch_pr_review_threads_mcp():
     with patch("my_agent_mcp.server._resolve_repo", new_callable=AsyncMock) as mock_res_repo, \
          patch("my_agent_mcp.server._git_review_coordinator.get_pull_request", new_callable=AsyncMock) as mock_pr, \
          patch("my_agent_mcp.server._git_review_coordinator.fetch_pr_threads", new_callable=AsyncMock) as mock_threads, \
-         patch("my_agent_mcp.server._git_review_coordinator.fetch_issue_comments", new_callable=AsyncMock) as mock_issues:
+         patch("my_agent_mcp.server._git_review_coordinator.fetch_issue_comments", new_callable=AsyncMock) as mock_issues, \
+         patch("my_agent_mcp.server._git_review_coordinator.fetch_review_state", new_callable=AsyncMock) as mock_state:
 
         mock_res_repo.return_value = ("org", "repo")
-        mock_pr.return_value = {"title": "Feature PR", "state": "open", "user": {"login": "author"}}
+        mock_pr.return_value = {"number": 123, "title": "Feature PR", "state": "open", "user": {"login": "author"}}
         mock_threads.return_value = [mock_thread]
-        mock_issues.return_value = []
+        mock_issues.return_value = [
+            {"id": 1, "author": "ci", "author_type": "Bot", "body": "coverage 90%", "created_at": "2026-09-08T00:00:00Z"},
+            {"id": 2, "author": "lead_dev", "author_type": "User", "body": "LGTM after fix", "created_at": "2026-09-08T00:00:00Z"},
+        ]
+        mock_state.return_value = {
+            "threads": {555: (True, True)},
+            "reviews": [{"author": {"login": "lead_dev"}, "state": "CHANGES_REQUESTED", "body": "See threads", "submittedAt": "2026-09-07T01:00:00Z"}],
+            "truncated": False,
+        }
 
-        result = await fetch_pr_review_threads(pull_number=123)
+        full = await fetch_pr_review_threads(pull_number=123, compact=False)
+        assert full["status"] == "ok"
+        assert full["repo"] == "org/repo"
+        assert full["pull_number"] == 123
+        assert full["threads_count"] == 1
+        assert full["unresolved_count"] == 0
+        assert full["review_threads"][0]["thread_id"] == 555
+        assert full["review_threads"][0]["resolved"] is True
+        assert full["reviews"][0]["state"] == "CHANGES_REQUESTED"
 
-        assert result["status"] == "ok"
-        assert result["repo"] == "org/repo"
-        assert result["pull_number"] == 123
-        assert result["threads_count"] == 1
-        assert result["review_threads"][0]["thread_id"] == 555
+        only_open = await fetch_pr_review_threads(pull_number=123, compact=False, unresolved_only=True)
+        assert only_open["review_threads"] == []
+
+        compact = await fetch_pr_review_threads(pull_number=123)
+        text = compact["text"]
+        assert "review_threads" not in compact
+        assert "#555 src/main.py:10 [resolved] [outdated]" in text
+        assert "lead_dev (#555): Please fix this." in text
+        assert "@@ -8,3 +8,4 @@" not in text
+        assert "CHANGES_REQUESTED" in text
+        assert "LGTM after fix" in text
+        assert "coverage 90%" not in text
+
+        newer = await fetch_pr_review_threads(pull_number=123, since="2026-09-08T12:00:00Z")
+        assert "Please fix this." not in newer["text"]
+        assert "LGTM after fix" not in newer["text"]
 
 
 @pytest.mark.asyncio

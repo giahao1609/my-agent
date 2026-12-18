@@ -167,6 +167,16 @@ class GitReviewCoordinator:
         """Asynchronously call GitHub API in a worker thread."""
         return await asyncio.to_thread(self._request_sync, endpoint, method, payload)
 
+    async def _get_all_pages(self, endpoint: str, max_pages: int = 10) -> list[dict[str, Any]]:
+        """GET a list endpoint page by page until a short page, so >100 items are not silently cut."""
+        items: list[dict[str, Any]] = []
+        for page in range(1, max_pages + 1):
+            chunk = await self._request(f"{endpoint}?per_page=100&page={page}")
+            items.extend(chunk)
+            if len(chunk) < 100:
+                break
+        return items
+
     async def get_pull_request(self, owner: str, repo: str, pull_number: int) -> dict[str, Any]:
         """Fetch general pull request details."""
         return await self._request(f"/repos/{owner}/{repo}/pulls/{pull_number}")
@@ -178,9 +188,7 @@ class GitReviewCoordinator:
         pull_number: int,
     ) -> list[ReviewThread]:
         """Fetch all inline review comments and organize them into grouped threads."""
-        raw_comments: list[dict[str, Any]] = await self._request(
-            f"/repos/{owner}/{repo}/pulls/{pull_number}/comments?per_page=100"
-        )
+        raw_comments = await self._get_all_pages(f"/repos/{owner}/{repo}/pulls/{pull_number}/comments")
 
         threads_map: dict[int, ReviewThread] = {}
         child_comments: list[ReviewComment] = []
@@ -251,17 +259,124 @@ class GitReviewCoordinator:
         pull_number: int,
     ) -> list[dict[str, Any]]:
         """Fetch general conversation comments from the PR's issue timeline."""
-        raw = await self._request(f"/repos/{owner}/{repo}/issues/{pull_number}/comments?per_page=100")
+        raw = await self._get_all_pages(f"/repos/{owner}/{repo}/issues/{pull_number}/comments")
         return [
             {
                 "id": item["id"],
                 "author": item.get("user", {}).get("login", "unknown"),
+                "author_type": item.get("user", {}).get("type", ""),
                 "body": item.get("body", ""),
                 "created_at": item.get("created_at", ""),
                 "html_url": item.get("html_url", ""),
             }
             for item in raw
         ]
+
+    _REVIEW_STATE_QUERY = """
+    query($o:String!,$n:String!,$pr:Int!,$after:String){repository(owner:$o,name:$n){pullRequest(number:$pr){
+      reviews(first:100){pageInfo{hasNextPage} nodes{author{login} state body submittedAt}}
+      reviewThreads(first:100,after:$after){pageInfo{hasNextPage endCursor}
+        nodes{isResolved isOutdated comments(first:1){nodes{databaseId}}}}
+    }}}
+    """
+
+    async def fetch_review_state(self, owner: str, repo: str, pull_number: int) -> dict[str, Any]:
+        """Resolved and outdated flags per thread plus review bodies, which REST does not expose.
+
+        Returns {"threads": {root_comment_id: (resolved, outdated)}, "reviews": [...], "truncated": bool}.
+        """
+        threads: dict[int, tuple[bool, bool]] = {}
+        reviews: list[dict[str, Any]] = []
+        truncated = False
+        after: str | None = None
+        for _ in range(10):
+            data = await self._request(
+                "/graphql",
+                method="POST",
+                payload={
+                    "query": self._REVIEW_STATE_QUERY,
+                    "variables": {"o": owner, "n": repo, "pr": pull_number, "after": after},
+                },
+            )
+            if data.get("errors"):
+                raise RuntimeError(f"GitHub GraphQL error: {data['errors'][0].get('message', data['errors'])}")
+            pr = data["data"]["repository"]["pullRequest"]
+            if after is None:
+                reviews = pr["reviews"]["nodes"]
+                truncated = bool(pr["reviews"]["pageInfo"]["hasNextPage"])
+            for node in pr["reviewThreads"]["nodes"]:
+                first = node["comments"]["nodes"]
+                if first:
+                    threads[first[0]["databaseId"]] = (bool(node["isResolved"]), bool(node["isOutdated"]))
+            page = pr["reviewThreads"]["pageInfo"]
+            if not page["hasNextPage"]:
+                break
+            after = page["endCursor"]
+        else:
+            truncated = True
+        return {"threads": threads, "reviews": reviews, "truncated": truncated}
+
+    @staticmethod
+    def _clip(text: str, limit: int = 1500) -> str:
+        collapsed = re.sub(r"\n{2,}", "\n", text.replace("\r", "")).strip()
+        return collapsed if len(collapsed) <= limit else collapsed[:limit] + " ...[cut]"
+
+    def format_pr_feedback_compact(
+        self,
+        pr_info: dict[str, Any],
+        threads: list[ReviewThread],
+        reviews: list[dict[str, Any]],
+        issue_comments: list[dict[str, Any]],
+        outdated: set[int] | None = None,
+        since: str | None = None,
+        truncated: bool = False,
+    ) -> str:
+        """One compact text block: threads (with comment ids for replying), review bodies, conversation comments.
+
+        No diff hunks, no URLs, no bot comments; `since` keeps only items newer than that ISO time.
+        """
+        outdated = outdated or set()
+
+        def newer(ts: str) -> bool:
+            return not since or ts > since
+
+        out = [
+            f"# PR #{pr_info.get('number', '?')} {pr_info.get('title', '')} "
+            f"[{str(pr_info.get('state', '')).upper()}] by {pr_info.get('user', {}).get('login', '?')}",
+        ]
+        if truncated:
+            out.append("WARNING: more than 100 reviews or too many threads, output truncated")
+
+        out += ["", "## Review threads"]
+        shown = 0
+        for t in threads:
+            fresh = [c for c in t.comments if newer(c.created_at)]
+            if not fresh:
+                continue
+            shown += 1
+            flags = (" [resolved]" if t.resolved else "") + (" [outdated]" if t.thread_id in outdated else "")
+            out.append(f"- #{t.thread_id} {t.path or '?'}:{t.line or '?'}{flags}")
+            for c in fresh:
+                body = self._clip(c.body).replace("\n", "\n      ")
+                out.append(f"    {c.author} (#{c.comment_id}): {body}")
+        if not shown:
+            out.append("(none)")
+
+        out += ["", "## Reviews"]
+        review_rows = [r for r in reviews if (r.get("body") or "").strip() and newer(r.get("submittedAt") or "")]
+        for r in review_rows:
+            author = (r.get("author") or {}).get("login", "ghost")
+            out.append(f"- {author} [{r.get('state')}]: {self._clip(r['body']).replace(chr(10), chr(10) + '    ')}")
+        if not review_rows:
+            out.append("(none)")
+
+        out += ["", "## Comments"]
+        comment_rows = [c for c in issue_comments if c.get("author_type") != "Bot" and newer(c.get("created_at", ""))]
+        for c in comment_rows:
+            out.append(f"- {c['author']} (#{c['id']}): {self._clip(c['body']).replace(chr(10), chr(10) + '    ')}")
+        if not comment_rows:
+            out.append("(none)")
+        return "\n".join(out)
 
     def format_thread_markdown(self, thread: ReviewThread, index: int | None = None) -> str:
         """Format a single review thread into a scannable, standardized markdown card."""

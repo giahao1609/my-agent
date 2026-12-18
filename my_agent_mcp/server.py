@@ -4424,37 +4424,73 @@ async def fetch_pr_review_threads(
     repo: str | None = None,
     project_id: str | None = None,
     unresolved_only: bool = False,
+    compact: bool = True,
+    since: str | None = None,
 ) -> dict[str, object]:
-    """Fetch inline code review comment threads and timeline comments for a Pull Request."""
+    """Fetch PR feedback: inline review threads (with real resolved/outdated state), review bodies and conversation comments.
+
+    compact=True (default) returns one short `text` block with comment ids for replying, no diff hunks or bot comments.
+    compact=False returns the full structured threads. `since` is an ISO time: only newer items are returned.
+    """
     await _initialize()
     owner, repo_name = await _resolve_repo(repo, project_id)
     pr_info = await _git_review_coordinator.get_pull_request(owner, repo_name, pull_number)
     threads = await _git_review_coordinator.fetch_pr_threads(owner, repo_name, pull_number)
     issue_comments = await _git_review_coordinator.fetch_issue_comments(owner, repo_name, pull_number)
+    state = await _git_review_coordinator.fetch_review_state(owner, repo_name, pull_number)
 
+    outdated: set[int] = set()
+    for t in threads:
+        flags = state["threads"].get(t.thread_id)
+        if flags:
+            t.resolved, is_outdated = flags
+            if is_outdated:
+                outdated.add(t.thread_id)
+
+    total = len(threads)
+    unresolved_count = sum(1 for t in threads if not t.resolved)
     if unresolved_only:
         threads = [t for t in threads if not t.resolved]
 
-    formatted = _git_review_coordinator.format_pr_overview_markdown(
-        pr_info=pr_info,
-        threads=threads,
-        owner=owner,
-        repo=repo_name,
-    )
-
-    return {
+    base: dict[str, object] = {
         "status": "ok",
         "repo": f"{owner}/{repo_name}",
         "pull_number": pull_number,
         "title": pr_info.get("title", ""),
         "state": pr_info.get("state", ""),
         "author": pr_info.get("user", {}).get("login", ""),
-        "threads_count": len(threads),
-        "formatted_presentation": formatted,
-        "review_threads": [t.to_dict() for t in threads],
-        "timeline_comments_count": len(issue_comments),
-        "timeline_comments": issue_comments,
+        "threads_count": total,
+        "unresolved_count": unresolved_count,
+        "truncated": state["truncated"],
     }
+
+    if compact:
+        base["text"] = _git_review_coordinator.format_pr_feedback_compact(
+            pr_info=pr_info,
+            threads=threads,
+            reviews=state["reviews"],
+            issue_comments=issue_comments,
+            outdated=outdated,
+            since=since,
+            truncated=state["truncated"],
+        )
+        return base
+
+    base.update(
+        {
+            "formatted_presentation": _git_review_coordinator.format_pr_overview_markdown(
+                pr_info=pr_info,
+                threads=threads,
+                owner=owner,
+                repo=repo_name,
+            ),
+            "review_threads": [t.to_dict() for t in threads],
+            "reviews": state["reviews"],
+            "timeline_comments_count": len(issue_comments),
+            "timeline_comments": issue_comments,
+        }
+    )
+    return base
 
 
 @mcp.tool()
