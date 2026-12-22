@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 import json
 import logging
 import os
@@ -277,11 +277,49 @@ _model_provider = build_model_backend_provider(
 _model_composition: ModelAgentComposition | None = None
 
 _coder_stack: CoderAgentStack | None = None
+_coder_stack_lock = asyncio.Lock()
 _coder_tasks: dict[str, asyncio.Task[None]] = {}
 _coder_task_failures: dict[str, dict[str, str]] = {}
 _coder_worker_tasks: dict[str, asyncio.Task[None]] = {}
 _coder_worker_failures: dict[str, dict[str, str]] = {}
 _coder_worker_lock = asyncio.Lock()
+
+# External hosts (Claude, Codex, Antigravity) often exit without publishing `stop`, which used to
+# leave their sessions `running` forever and let resume pick a long-dead one. A session idle
+# longer than this TTL is not offered for resume and is expired to `failed` at startup.
+# 0 disables expiry.
+_CODER_SESSION_TTL_ENV = "MYAGENT_CODER_SESSION_TTL_HOURS"
+_CODER_SESSION_TTL_DEFAULT_HOURS = 168.0
+_CODER_SESSION_TOUCH_INTERVAL_SECONDS = 60.0
+_coder_session_last_touch: dict[str, float] = {}
+
+
+def _coder_session_ttl() -> timedelta | None:
+    raw = os.environ.get(_CODER_SESSION_TTL_ENV, "").strip()
+    try:
+        hours = float(raw) if raw else _CODER_SESSION_TTL_DEFAULT_HOURS
+    except ValueError:
+        logger.warning("Ignoring invalid %s=%r, using %s", _CODER_SESSION_TTL_ENV, raw, _CODER_SESSION_TTL_DEFAULT_HOURS)
+        hours = _CODER_SESSION_TTL_DEFAULT_HOURS
+    return timedelta(hours=hours) if hours > 0 else None
+
+
+def _coder_session_active_since() -> datetime | None:
+    ttl = _coder_session_ttl()
+    return datetime.now(UTC) - ttl if ttl is not None else None
+
+
+async def _touch_coder_session(stack: CoderAgentStack, session_id: str) -> None:
+    """Record host activity, at most once per interval per session, so idle detection stays cheap."""
+    now = asyncio.get_running_loop().time()
+    last = _coder_session_last_touch.get(session_id)
+    if last is not None and now - last < _CODER_SESSION_TOUCH_INTERVAL_SECONDS:
+        return
+    _coder_session_last_touch[session_id] = now
+    try:
+        await stack.session_store.touch(session_id)
+    except Exception:
+        logger.exception("Failed to record activity for coder session %s", session_id)
 
 mcp = MCPServer("my-agent")
 
@@ -822,6 +860,7 @@ async def cancel_task(
     session = await stack.session_store.get_latest_resumable(
         task.project_id,
         task_id=task.task_id,
+        active_since=_coder_session_active_since(),
     )
 
     if session is not None:
@@ -855,6 +894,7 @@ async def complete_task(
     session = await stack.session_store.get_latest_resumable(
         task.project_id,
         task_id=task.task_id,
+        active_since=_coder_session_active_since(),
     )
 
     if session is not None:
@@ -2682,8 +2722,27 @@ async def get_handoff_history(task_id: str | None = None) -> list[dict[str, obje
 async def _get_coder_stack() -> CoderAgentStack:
     global _coder_stack
 
-    if _coder_stack is None:
-        _coder_stack = await build_coder_agent_stack(DB_PATH, approval_store=pending_approvals)
+    if _coder_stack is not None:
+        return _coder_stack
+
+    # Concurrent first callers must share one stack: two stacks mean two runtimes, and a session
+    # started in one is unknown to the other.
+    async with _coder_stack_lock:
+        if _coder_stack is None:
+            stack = await build_coder_agent_stack(DB_PATH, approval_store=pending_approvals)
+            idle_before = _coder_session_active_since()
+            if idle_before is not None:
+                try:
+                    expired = await stack.session_store.expire_stale(idle_before)
+                    if expired:
+                        logger.info(
+                            "Expired %d coder session(s) idle since before %s",
+                            len(expired),
+                            idle_before.isoformat(),
+                        )
+                except Exception:
+                    logger.exception("Failed to expire stale coder sessions")
+            _coder_stack = stack
 
     return _coder_stack
 
@@ -3050,6 +3109,7 @@ async def get_latest_resumable_coder_session(
     session = await stack.session_store.get_latest_resumable(
         project.project_id,
         task_id=project.active_task_id,
+        active_since=_coder_session_active_since(),
     )
 
     if session is None:
@@ -3414,6 +3474,8 @@ async def publish_coder_event(
     except ValueError as exc:
         raise ValueError(f"unknown coder event type: {event_type}") from exc
 
+    # Record activity before publishing: a `stop` event ends the session, so publish stays the last step.
+    await _touch_coder_session(stack, session_id)
     await stack.runtime.publish_event(
         AgentEvent(
             type=resolved_type,
@@ -3442,6 +3504,7 @@ async def next_coder_command(
         raise ValueError("timeout_seconds must be > 0 and <= 30")
 
     stack = await _get_coder_stack()
+    await _touch_coder_session(stack, session_id)
 
     try:
         command = await asyncio.wait_for(
