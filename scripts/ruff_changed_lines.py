@@ -47,6 +47,7 @@ def ruff_findings(paths: list[str]) -> list[dict]:
         [sys.executable, "-m", "ruff", "check", "--output-format", "json", "--no-fix", *paths],
         capture_output=True,
         text=True,
+        check=False,  # exit 1 only means findings; real failures are handled below
     )
     if proc.returncode not in (0, 1):
         sys.stderr.write(proc.stderr)
