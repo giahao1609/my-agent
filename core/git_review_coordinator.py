@@ -316,10 +316,32 @@ class GitReviewCoordinator:
             truncated = True
         return {"threads": threads, "reviews": reviews, "truncated": truncated}
 
+    # Inline comments are clipped so one huge comment cannot flood the output; review bodies and
+    # conversation comments carry the reviewer's summary and decisions, so they are never clipped.
+    INLINE_COMMENT_LIMIT = 4000
+
     @staticmethod
-    def _clip(text: str, limit: int = 1500) -> str:
+    def _clip(text: str, limit: int | None = None, comment_id: int | None = None) -> str:
         collapsed = re.sub(r"\n{2,}", "\n", text.replace("\r", "")).strip()
-        return collapsed if len(collapsed) <= limit else collapsed[:limit] + " ...[cut]"
+        if limit is None or len(collapsed) <= limit:
+            return collapsed
+        where = f", full text: comment #{comment_id}" if comment_id is not None else ""
+        return f"{collapsed[:limit]} ...[cut {len(collapsed) - limit} chars{where}]"
+
+    _VERDICT_STATES = ("APPROVED", "CHANGES_REQUESTED", "DISMISSED")
+
+    @classmethod
+    def _latest_verdicts(cls, reviews: list[dict[str, Any]]) -> list[str]:
+        """Latest standing verdict per reviewer, as GitHub counts it: COMMENTED does not replace a verdict."""
+        latest: dict[str, tuple[str, str]] = {}
+        for r in sorted(reviews, key=lambda r: r.get("submittedAt") or ""):
+            state = str(r.get("state") or "")
+            if state == "PENDING":
+                continue
+            author = (r.get("author") or {}).get("login", "ghost")
+            if state in cls._VERDICT_STATES or author not in latest:
+                latest[author] = (state, (r.get("submittedAt") or "")[:10])
+        return [f"{a} {s} ({d})" for a, (s, d) in latest.items()]
 
     def format_pr_feedback_compact(
         self,
@@ -331,9 +353,11 @@ class GitReviewCoordinator:
         since: str | None = None,
         truncated: bool = False,
     ) -> str:
-        """One compact text block: threads (with comment ids for replying), review bodies, conversation comments.
+        """One compact text block: latest verdict per reviewer, threads (with comment ids for replying),
+        every submitted review (body-less ones as a state line), conversation comments.
 
         No diff hunks, no URLs, no bot comments; `since` keeps only items newer than that ISO time.
+        Review and conversation bodies are never clipped; inline comments over INLINE_COMMENT_LIMIT are.
         """
         outdated = outdated or set()
 
@@ -344,6 +368,8 @@ class GitReviewCoordinator:
             f"# PR #{pr_info.get('number', '?')} {pr_info.get('title', '')} "
             f"[{str(pr_info.get('state', '')).upper()}] by {pr_info.get('user', {}).get('login', '?')}",
         ]
+        verdicts = self._latest_verdicts(reviews)
+        out.append("Verdict: " + ("; ".join(verdicts) if verdicts else "no reviews yet"))
         if truncated:
             out.append("WARNING: more than 100 reviews or too many threads, output truncated")
 
@@ -357,16 +383,18 @@ class GitReviewCoordinator:
             flags = (" [resolved]" if t.resolved else "") + (" [outdated]" if t.thread_id in outdated else "")
             out.append(f"- #{t.thread_id} {t.path or '?'}:{t.line or '?'}{flags}")
             for c in fresh:
-                body = self._clip(c.body).replace("\n", "\n      ")
+                body = self._clip(c.body, self.INLINE_COMMENT_LIMIT, c.comment_id).replace("\n", "\n      ")
                 out.append(f"    {c.author} (#{c.comment_id}, {c.created_at[:10]}): {body}")
         if not shown:
             out.append("(none)")
 
         out += ["", "## Reviews"]
-        review_rows = [r for r in reviews if (r.get("body") or "").strip() and newer(r.get("submittedAt") or "")]
+        review_rows = [r for r in reviews if r.get("state") != "PENDING" and newer(r.get("submittedAt") or "")]
         for r in review_rows:
             author = (r.get("author") or {}).get("login", "ghost")
-            out.append(f"- {author} [{r.get('state')}, {(r.get('submittedAt') or '')[:10]}]: {self._clip(r['body']).replace(chr(10), chr(10) + '    ')}")
+            head = f"- {author} [{r.get('state')}, {(r.get('submittedAt') or '')[:10]}]"
+            body = self._clip(r.get("body") or "")
+            out.append(f"{head}: {body.replace(chr(10), chr(10) + '    ')}" if body else head)
         if not review_rows:
             out.append("(none)")
 
