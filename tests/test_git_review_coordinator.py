@@ -314,3 +314,69 @@ async def test_submit_pull_request_review_invalid_event():
             event="INVALID",
         )
 
+
+
+def _compact(coordinator, threads=None, reviews=None, issue_comments=None, since=None):
+    return coordinator.format_pr_feedback_compact(
+        pr_info={"number": 7, "title": "T", "state": "open", "user": {"login": "dev"}},
+        threads=threads or [],
+        reviews=reviews or [],
+        issue_comments=issue_comments or [],
+        since=since,
+    )
+
+
+def test_compact_keeps_long_review_and_conversation_bodies_whole():
+    coordinator = GitReviewCoordinator(token="test_token")
+    long_body = "head " + "x" * 6000 + " TAIL_MARKER"
+    text = _compact(
+        coordinator,
+        reviews=[{"author": {"login": "lead"}, "state": "COMMENTED", "body": long_body, "submittedAt": "2026-12-14T01:00:00Z"}],
+        issue_comments=[{"id": 9, "author": "lead", "author_type": "User", "body": long_body, "created_at": "2026-12-14T02:00:00Z"}],
+    )
+    assert text.count("TAIL_MARKER") == 2
+    assert "[cut" not in text
+
+
+def test_compact_clips_only_very_long_inline_comments_and_names_the_id():
+    coordinator = GitReviewCoordinator(token="test_token")
+    limit = GitReviewCoordinator.INLINE_COMMENT_LIMIT
+    short = ReviewComment(comment_id=1, author="lead", body="y" * (limit - 10), created_at="2026-12-14T01:00:00Z", html_url="")
+    huge = ReviewComment(comment_id=2, author="lead", body="z" * (limit + 500) + "LOST", created_at="2026-12-14T01:00:00Z", html_url="")
+    threads = [
+        ReviewThread(thread_id=1, path="a.py", line=1, diff_hunk="", comments=[short]),
+        ReviewThread(thread_id=2, path="b.py", line=2, diff_hunk="", comments=[huge]),
+    ]
+    text = _compact(coordinator, threads=threads)
+    assert "y" * (limit - 10) in text
+    assert "LOST" not in text
+    assert "[cut 504 chars, full text: comment #2]" in text
+
+
+def test_compact_lists_body_less_reviews_and_latest_verdict():
+    coordinator = GitReviewCoordinator(token="test_token")
+    reviews = [
+        {"author": {"login": "lead"}, "state": "CHANGES_REQUESTED", "body": "fix it", "submittedAt": "2026-12-14T01:00:00Z"},
+        {"author": {"login": "lead"}, "state": "APPROVED", "body": "", "submittedAt": "2026-12-15T01:00:00Z"},
+        {"author": {"login": "lead"}, "state": "COMMENTED", "body": "nit", "submittedAt": "2026-12-16T01:00:00Z"},
+        {"author": {"login": "qa"}, "state": "COMMENTED", "body": "", "submittedAt": "2026-12-15T02:00:00Z"},
+        {"author": {"login": "me"}, "state": "PENDING", "body": "draft", "submittedAt": None},
+    ]
+    text = _compact(coordinator, reviews=reviews)
+    assert "Verdict: lead APPROVED (2026-12-15); qa COMMENTED (2026-12-15)" in text
+    assert "- lead [APPROVED, 2026-12-15]\n" in text
+    assert "- qa [COMMENTED, 2026-12-15]\n" in text
+    assert "draft" not in text and "me [" not in text
+
+
+def test_compact_verdict_ignores_since_but_review_list_honours_it():
+    coordinator = GitReviewCoordinator(token="test_token")
+    reviews = [{"author": {"login": "lead"}, "state": "APPROVED", "body": "", "submittedAt": "2026-12-15T01:00:00Z"}]
+    text = _compact(coordinator, reviews=reviews, since="2026-12-20T00:00:00Z")
+    assert "Verdict: lead APPROVED (2026-12-15)" in text
+    assert text.split("## Reviews")[1].split("## Comments")[0].strip() == "(none)"
+
+
+def test_compact_without_reviews_says_so():
+    coordinator = GitReviewCoordinator(token="test_token")
+    assert "Verdict: no reviews yet" in _compact(coordinator)
