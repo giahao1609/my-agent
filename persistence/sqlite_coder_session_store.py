@@ -155,60 +155,107 @@ class SQLiteCoderSessionStore:
         self,
         project_id: str,
         task_id: str | None = None,
+        active_since: datetime | None = None,
     ) -> SessionRecord | None:
+        """Latest resumable session; with `active_since`, sessions idle since before it are ignored."""
         return await asyncio.to_thread(
             self._get_latest_resumable_sync,
             project_id,
             task_id,
+            active_since,
         )
+
+    _RESUMABLE_STATES = (
+        SessionState.CREATED.value,
+        SessionState.STARTING.value,
+        SessionState.RUNNING.value,
+        SessionState.WAITING_APPROVAL.value,
+    )
 
     def _get_latest_resumable_sync(
         self,
         project_id: str,
         task_id: str | None,
+        active_since: datetime | None = None,
     ) -> SessionRecord | None:
-        resumable_states = (
-            SessionState.CREATED.value,
-            SessionState.STARTING.value,
-            SessionState.RUNNING.value,
-            SessionState.WAITING_APPROVAL.value,
-        )
+        clauses = ["project_id = ?", f"state IN ({', '.join('?' * len(self._RESUMABLE_STATES))})"]
+        params: list[object] = [project_id, *self._RESUMABLE_STATES]
+        if task_id is not None:
+            clauses.append("task_id = ?")
+            params.append(task_id)
+        if active_since is not None:
+            clauses.append("updated_at >= ?")
+            params.append(active_since.astimezone(UTC).isoformat())
 
         with self._connect() as connection:
-            if task_id is None:
-                row = connection.execute(
-                    """
-                    SELECT *
-                    FROM coder_sessions
-                    WHERE project_id = ?
-                      AND state IN (?, ?, ?, ?)
-                    ORDER BY updated_at DESC, session_id ASC
-                    LIMIT 1
-                    """,
-                    (
-                        project_id,
-                        *resumable_states,
-                    ),
-                ).fetchone()
-            else:
-                row = connection.execute(
-                    """
-                    SELECT *
-                    FROM coder_sessions
-                    WHERE project_id = ?
-                      AND task_id = ?
-                      AND state IN (?, ?, ?, ?)
-                    ORDER BY updated_at DESC, session_id ASC
-                    LIMIT 1
-                    """,
-                    (
-                        project_id,
-                        task_id,
-                        *resumable_states,
-                    ),
-                ).fetchone()
+            row = connection.execute(
+                f"""
+                SELECT *
+                FROM coder_sessions
+                WHERE {' AND '.join(clauses)}
+                ORDER BY updated_at DESC, session_id ASC
+                LIMIT 1
+                """,
+                params,
+            ).fetchone()
 
         return self._row_to_session(row) if row is not None else None
+
+    # Non-terminal states a session can be left in when its host goes away without stop/cancel.
+    _EXPIRABLE_STATES = (*_RESUMABLE_STATES, SessionState.CANCELLING.value)
+
+    async def touch(self, session_id: str) -> bool:
+        """Record activity on a non-terminal session. Returns False if it is unknown or terminal."""
+        return await asyncio.to_thread(self._touch_sync, session_id)
+
+    def _touch_sync(self, session_id: str) -> bool:
+        with self._connect() as connection:
+            cursor = connection.execute(
+                f"""
+                UPDATE coder_sessions
+                SET updated_at = ?
+                WHERE session_id = ?
+                  AND state IN ({', '.join('?' * len(self._EXPIRABLE_STATES))})
+                """,
+                (datetime.now(UTC).isoformat(), session_id, *self._EXPIRABLE_STATES),
+            )
+        return cursor.rowcount > 0
+
+    async def expire_stale(self, idle_before: datetime) -> tuple[str, ...]:
+        """Mark non-terminal sessions idle since before `idle_before` as failed.
+
+        Sessions that still own a PENDING approval are kept, so an approval the user has
+        not answered yet is never orphaned. Returns the expired session ids.
+        """
+        return await asyncio.to_thread(self._expire_stale_sync, idle_before)
+
+    def _expire_stale_sync(self, idle_before: datetime) -> tuple[str, ...]:
+        cutoff = idle_before.astimezone(UTC).isoformat()
+        placeholders = ", ".join("?" * len(self._EXPIRABLE_STATES))
+        with self._connect() as connection:
+            has_approvals = connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'pending_approvals'"
+            ).fetchone()
+            keep_pending = (
+                "AND session_id NOT IN (SELECT session_id FROM pending_approvals "
+                "WHERE status = 'PENDING' AND session_id IS NOT NULL)"
+                if has_approvals
+                else ""
+            )
+            where = f"state IN ({placeholders}) AND updated_at < ? {keep_pending}"
+            params = (*self._EXPIRABLE_STATES, cutoff)
+            ids = tuple(
+                str(row["session_id"])
+                for row in connection.execute(
+                    f"SELECT session_id FROM coder_sessions WHERE {where} ORDER BY session_id", params
+                ).fetchall()
+            )
+            if ids:
+                connection.execute(
+                    f"UPDATE coder_sessions SET state = ?, updated_at = ? WHERE {where}",
+                    (SessionState.FAILED.value, datetime.now(UTC).isoformat(), *params),
+                )
+        return ids
 
     @staticmethod
     def _row_to_session(row: sqlite3.Row) -> SessionRecord:
