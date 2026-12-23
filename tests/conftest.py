@@ -30,6 +30,9 @@ def isolate_mcp_security_per_test(
     - Restores clean state on teardown to eliminate cross-test pollution.
     """
     monkeypatch.setenv("MYAGENT_RUNTIME_ENV", "development")
+    # Never let a test read the developer's real Claude Code or Codex chats.
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", "/nonexistent/claude")
+    monkeypatch.setenv("CODEX_HOME", "/nonexistent/codex")
     repo_root = server.ROOT
 
     # Determine test workspace

@@ -3,11 +3,11 @@ from __future__ import annotations
 import asyncio
 import json
 import sqlite3
-from collections.abc import Generator
+from collections.abc import Generator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 
-from core.conversation import ConversationRecord
+from core.conversation import ConversationRecord, make_title
 from core.message import MessageRecord, MessageRole
 
 
@@ -137,6 +137,112 @@ class SQLiteConversationStore:
                 (project_id,),
             ).fetchall()
         return tuple(self._row_to_conversation(row) for row in rows)
+
+    async def import_conversation(
+        self,
+        conversation: ConversationRecord,
+        messages: Sequence[MessageRecord],
+    ) -> int:
+        """Insert an external chat, skipping messages already stored; return how many were new."""
+        return await asyncio.to_thread(self._import_conversation_sync, conversation, messages)
+
+    def _import_conversation_sync(
+        self,
+        conversation: ConversationRecord,
+        messages: Sequence[MessageRecord],
+    ) -> int:
+        key = (conversation.project_id, conversation.conversation_id)
+        with self._connect() as connection:
+            connection.execute(
+                "INSERT OR IGNORE INTO conversations (conversation_id, project_id, title, "
+                "summary, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    conversation.conversation_id,
+                    conversation.project_id,
+                    conversation.title,
+                    conversation.summary,
+                    conversation.created_at.isoformat(),
+                    conversation.updated_at.isoformat(),
+                ),
+            )
+            before = connection.total_changes
+            connection.executemany(
+                "INSERT OR IGNORE INTO messages (message_id, project_id, conversation_id, "
+                "role, content, metadata_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                [
+                    (
+                        m.message_id,
+                        m.project_id,
+                        m.conversation_id,
+                        m.role.value,
+                        m.content,
+                        json.dumps(dict(m.metadata), ensure_ascii=False),
+                        m.created_at.isoformat(),
+                    )
+                    for m in messages
+                ],
+            )
+            added = connection.total_changes - before
+            if added:
+                connection.execute(
+                    "UPDATE conversations SET title = COALESCE(?, title), "
+                    "updated_at = MAX(updated_at, ?) "
+                    "WHERE project_id = ? AND conversation_id = ?",
+                    (conversation.title, conversation.updated_at.isoformat(), *key),
+                )
+        return added
+
+    async def backfill_titles(self, project_id: str) -> int:
+        """Title untitled conversations from their first user message."""
+        return await asyncio.to_thread(self._backfill_titles_sync, project_id)
+
+    def _backfill_titles_sync(self, project_id: str) -> int:
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT c.conversation_id, (
+                    SELECT m.content FROM messages m
+                    WHERE m.project_id = c.project_id
+                      AND m.conversation_id = c.conversation_id
+                      AND m.role = ?
+                    ORDER BY m.created_at, m.rowid
+                    LIMIT 1
+                ) AS first_message
+                FROM conversations c
+                WHERE c.project_id = ? AND c.title IS NULL
+                """,
+                (MessageRole.USER.value, project_id),
+            ).fetchall()
+            updates = [
+                (title, project_id, row["conversation_id"])
+                for row in rows
+                if (title := make_title(row["first_message"] or ""))
+            ]
+            # updated_at is left alone so that "latest conversation" does not change.
+            connection.executemany(
+                "UPDATE conversations SET title = ? "
+                "WHERE project_id = ? AND conversation_id = ? AND title IS NULL",
+                updates,
+            )
+        return len(updates)
+
+    async def runtime_sources(self, project_id: str) -> dict[str, str]:
+        """Map conversation ID to the runtime recorded on its messages."""
+        return await asyncio.to_thread(self._runtime_sources_sync, project_id)
+
+    def _runtime_sources_sync(self, project_id: str) -> dict[str, str]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT conversation_id,
+                       MAX(json_extract(metadata_json, '$.runtime')) AS runtime
+                FROM messages
+                WHERE project_id = ?
+                GROUP BY conversation_id
+                """,
+                (project_id,),
+            ).fetchall()
+        return {row["conversation_id"]: row["runtime"] for row in rows if row["runtime"]}
 
     @staticmethod
     def _row_to_conversation(row: sqlite3.Row) -> ConversationRecord:

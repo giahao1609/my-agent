@@ -28,7 +28,7 @@ from core.checkpoint import CheckpointRecord
 from core.code_graph_sync import sync_code_graph as run_code_graph_sync
 from core.config import CoderRuntimeMode, settings
 from core.context import ExecutionContext
-from core.conversation import ConversationRecord
+from core.conversation import ConversationRecord, match_conversations
 from core.events import AgentEvent, EventType
 from core.message import MessageRecord, MessageRole
 from core.plan import PlanRecord, PlanStepRecord
@@ -49,6 +49,7 @@ from core.security_authorization import (
 from core.tools import ToolPermission
 from persistence.sqlite_checkpoint_store import SQLiteCheckpointStore
 from persistence.sqlite_code_graph_store import SQLiteCodeGraphStore
+from my_agent_mcp.host_transcripts import import_host_chats
 from persistence.sqlite_conversation_store import SQLiteConversationStore
 from persistence.sqlite_plan_store import SQLitePlanStore
 from persistence.sqlite_project_store import SQLiteProjectStore
@@ -1137,12 +1138,103 @@ async def complete_plan(
     }
 
 
+async def _import_host_chats(project_id: str) -> None:
+    """Pull in Claude Code and Codex chats held in this project's workspace."""
+    registered = await projects.list()
+    project = next((p for p in registered if p.project_id == project_id), None)
+    if project is None:
+        return
+    await import_host_chats(
+        conversations,
+        project.project_id,
+        project.workspace_path,
+        [p.workspace_path for p in registered],
+    )
+
+
+async def _find_conversation(
+    project_id: str,
+    reference: str,
+) -> tuple[ConversationRecord | None, dict[str, object]]:
+    """Resolve a user-supplied reference; on failure return the response to send."""
+    await _import_host_chats(project_id)
+    await conversations.backfill_titles(project_id)
+    matches = match_conversations(
+        await conversations.list_for_project(project_id), reference
+    )
+    if len(matches) == 1:
+        return matches[0], {}
+    return None, {
+        "status": "ambiguous_conversation" if matches else "conversation_not_found",
+        "project_id": project_id,
+        "reference": reference,
+        "candidates": [_conversation_summary(c) for c in matches[:10]],
+    }
+
+
+def _conversation_summary(record: ConversationRecord) -> dict[str, object]:
+    return {
+        "conversation_id": record.conversation_id,
+        "title": record.title,
+        "updated_at": record.updated_at.isoformat(),
+    }
+
+
+@mcp.tool()
+async def list_conversations(
+    project_id: str | None = None,
+    query: str | None = None,
+    limit: int = 20,
+) -> dict[str, object]:
+    """List a project's conversations, newest first, with title, source and date.
+
+    Covers Antigravity, Claude Code, Codex and coder sessions. Use it when the user
+    wants to see or pick a previous chat (like a resume menu): show the result as a
+    numbered table, then pass the chosen ID to `resume_project(conversation=...)`.
+    `query` filters by ID, ID prefix (8+ characters) or part of the title.
+    """
+    await _initialize()
+    if limit < 1:
+        raise ValueError("limit must be >= 1")
+
+    project = await _require_bound_project(project_id)
+    await _import_host_chats(project.project_id)
+    await conversations.backfill_titles(project.project_id)
+    records = await conversations.list_for_project(project.project_id)
+    if query is not None and query.strip():
+        records = match_conversations(records, query)
+    sources = await conversations.runtime_sources(project.project_id)
+
+    return {
+        "status": "ok",
+        "project_id": project.project_id,
+        "total": len(records),
+        "conversations": [
+            {
+                **_conversation_summary(record),
+                "source": sources.get(record.conversation_id)
+                or (
+                    "coder_session"
+                    if record.conversation_id.startswith("runtime-")
+                    else "unknown"
+                ),
+            }
+            for record in records[:limit]
+        ],
+    }
+
+
 @mcp.tool()
 async def resume_project(
     project_id: str | None = None,
     history_limit: int = 20,
+    conversation: str | None = None,
 ) -> dict[str, object]:
-    """Resume a project with its latest checkpoint, conversation, and history."""
+    """Resume a project with its latest checkpoint, conversation, and history.
+
+    Pass `conversation` when the user names a specific chat: its ID, the first
+    8 or more characters of the ID, or part of its title.
+    """
     await _initialize()
 
     project = await _require_bound_project(project_id)
@@ -1165,8 +1257,16 @@ async def resume_project(
             project.project_id,
             task_id=None,
         )
-    conversation_list = await conversations.list_for_project(project.project_id)
-    latest_conversation = conversation_list[0] if conversation_list else None
+    if conversation is not None:
+        latest_conversation, problem = await _find_conversation(
+            project.project_id, conversation
+        )
+        if latest_conversation is None:
+            return problem
+    else:
+        await _import_host_chats(project.project_id)
+        conversation_list = await conversations.list_for_project(project.project_id)
+        latest_conversation = conversation_list[0] if conversation_list else None
 
     history_records = ()
     if latest_conversation is not None:
@@ -3221,7 +3321,10 @@ async def resume_coder_session(
     session_id: str,
     project_id: str | None = None,
 ) -> dict[str, object]:
-    """Resume a durable Coder Agent session after runtime/MCP restart."""
+    """Resume a durable Coder Agent session after runtime/MCP restart.
+
+    `session_id` also accepts an ID prefix (8+ characters) or part of the title.
+    """
     await _initialize()
 
     if not session_id.strip():
@@ -3237,6 +3340,13 @@ async def resume_coder_session(
 
     stack = await _get_coder_stack()
     durable = await stack.session_store.get(session_id)
+    if durable is None:
+        match, problem = await _find_conversation(project.project_id, session_id)
+        if match is None and problem["candidates"]:
+            return problem
+        if match is not None:
+            session_id = match.conversation_id
+            durable = await stack.session_store.get(session_id)
 
     if durable is None:
         return {
@@ -3406,7 +3516,10 @@ async def get_coder_history(
     project_id: str | None = None,
     limit: int | None = None,
 ) -> dict[str, object]:
-    """Return durable MyAgent history for an existing Coder Agent session."""
+    """Return durable MyAgent history for a conversation or Coder Agent session.
+
+    `session_id` also accepts an ID prefix (8+ characters) or part of the title.
+    """
     await _initialize()
 
     if not session_id.strip():
@@ -3428,12 +3541,17 @@ async def get_coder_history(
         session_id,
     )
     if conversation is None:
-        return {
-            "status": "session_not_found",
-            "session_id": session_id,
-            "project_id": project.project_id,
-            "history": [],
-        }
+        conversation, problem = await _find_conversation(project.project_id, session_id)
+        if conversation is None:
+            if problem["candidates"]:
+                return {**problem, "history": []}
+            return {
+                "status": "session_not_found",
+                "session_id": session_id,
+                "project_id": project.project_id,
+                "history": [],
+            }
+        session_id = conversation.conversation_id
 
     records = await conversations.history(
         project.project_id,

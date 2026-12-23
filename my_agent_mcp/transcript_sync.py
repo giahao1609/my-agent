@@ -238,6 +238,8 @@ async def sync(
         existing_ids.add(message_id)
         added += 1
 
+    await conversations.backfill_titles(project_id)
+
     return added
 
 
