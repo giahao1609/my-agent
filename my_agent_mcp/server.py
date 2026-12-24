@@ -133,6 +133,7 @@ from persistence.sqlite_handoff_history_store import SqliteHandoffHistoryStore
 from persistence.sqlite_pending_approval_store import SqlitePendingApprovalStore
 from core.resume_assembler import ResumeAssembler
 from core.git_review_coordinator import GitReviewCoordinator, parse_github_remote
+from core.pr_read_marks import PrReadMarks
 from core.runtime_environment import (
     ProductionDatabaseProtectionError,
     RuntimeConfig,
@@ -4554,6 +4555,73 @@ async def fetch_pr_review_threads(
         }
     )
     return base
+
+
+@mcp.tool()
+async def get_new_pr_comments(
+    branch: str | None = None,
+    repo: str | None = None,
+    pull_number: int | None = None,
+    project_id: str | None = None,
+    mark_read: bool = True,
+) -> dict[str, object]:
+    """Return only the PR feedback not read before, for the open PR of a branch. Use for "get the new comments".
+
+    `branch` and `repo` ("owner/repo") default to the active project's checkout; pass both when working in
+    another repository. What was read is remembered across sessions and hosts. The first read of a PR returns
+    its unresolved threads, reviews and comments. Your own comments are not returned. mark_read=False only
+    peeks. To see feedback again, use fetch_pr_review_threads.
+    """
+    await _initialize()
+    owner, repo_name = await _resolve_repo(repo, project_id)
+    if pull_number is None:
+        if not branch:
+            project = await _resolve_project(project_id)
+            workspace = Path(project.workspace_path) if project and project.workspace_path else Path.cwd()
+            if repo and _git_review_coordinator.detect_repo_from_git(workspace) != (owner, repo_name):
+                raise ValueError(f"The active checkout is not {owner}/{repo_name}: pass branch or pull_number.")
+            branch = _git_review_coordinator.current_branch(workspace)
+        pull_number = await _git_review_coordinator.find_open_pull_request(owner, repo_name, branch)
+
+    marks = PrReadMarks(Path(DB_PATH).expanduser().resolve().parent / "pr_read_marks")
+    seen = marks.load(owner, repo_name, pull_number)
+    pr_info, threads, issue_comments, state = await asyncio.gather(
+        _git_review_coordinator.get_pull_request(owner, repo_name, pull_number),
+        _git_review_coordinator.fetch_pr_threads(owner, repo_name, pull_number),
+        _git_review_coordinator.fetch_issue_comments(owner, repo_name, pull_number),
+        _git_review_coordinator.fetch_review_state(owner, repo_name, pull_number),
+    )
+    outdated: set[int] = set()
+    for t in threads:
+        t.resolved, is_outdated = state["threads"].get(t.thread_id, (t.resolved, False))
+        if is_outdated:
+            outdated.add(t.thread_id)
+
+    items = _git_review_coordinator.feedback_items(threads, state["reviews"], issue_comments)
+    new = {key for key, author in items.items() if author != state.get("viewer")} - (seen or set())
+    if seen is None:
+        new -= {f"line:{c.comment_id}" for t in threads if t.resolved for c in t.comments}
+
+    result: dict[str, object] = {
+        "status": "ok",
+        "repo": f"{owner}/{repo_name}",
+        "pull_number": pull_number,
+        "first_read": seen is None,
+        "new_count": len(new),
+    }
+    if new:
+        result["text"] = _git_review_coordinator.format_pr_feedback_compact(
+            pr_info=pr_info,
+            threads=threads,
+            reviews=state["reviews"],
+            issue_comments=issue_comments,
+            outdated=outdated,
+            truncated=state["truncated"],
+            only=new,
+        )
+    if mark_read:
+        marks.add(owner, repo_name, pull_number, set(items))
+    return result
 
 
 @mcp.tool()

@@ -15,6 +15,7 @@ DO NOT post responses piecemeal or ask for confirmations repeatedly for individu
    - Automatically identify the Git repo from workspace configuration (`owner/repo`) and fetch review threads by PR number (`pull_number`).
    - Group comments into threads, extracting target file paths, line numbers, and diff hunks.
    - Filter for unresolved discussions (`unresolved_only=True`).
+   - When the user asks for the new or latest comments of a branch or PR, call `get_new_pr_comments` instead: it finds the PR from the branch and returns only feedback not read before.
 
 2. **Analyze Code & Draft Batch Resolutions**:
    - Trace line references in the local workspace, examine reviewer intent, and make necessary code adjustments.
