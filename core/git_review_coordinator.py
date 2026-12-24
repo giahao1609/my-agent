@@ -12,6 +12,7 @@ import os
 import re
 import subprocess
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -181,6 +182,27 @@ class GitReviewCoordinator:
         """Fetch general pull request details."""
         return await self._request(f"/repos/{owner}/{repo}/pulls/{pull_number}")
 
+    async def find_open_pull_request(self, owner: str, repo: str, branch: str) -> int:
+        """Return the number of the open pull request whose head is `branch`."""
+        query = urllib.parse.urlencode({"head": f"{owner}:{branch}", "state": "open"})
+        found = await self._request(f"/repos/{owner}/{repo}/pulls?{query}")
+        if not found:
+            raise ValueError(f"No open pull request for branch '{branch}' in {owner}/{repo}.")
+        if len(found) > 1:
+            numbers = ", ".join(f"#{pr['number']}" for pr in found)
+            raise ValueError(f"Branch '{branch}' has several open pull requests ({numbers}): pass pull_number.")
+        return int(found[0]["number"])
+
+    def current_branch(self, cwd: Path) -> str:
+        """Return the checked-out branch of the repository at `cwd`."""
+        result = subprocess.run(
+            ["git", "branch", "--show-current"], cwd=str(cwd), capture_output=True, text=True, check=False
+        )
+        branch = result.stdout.strip()
+        if not branch:
+            raise ValueError(f"No branch is checked out at '{cwd}': pass branch or pull_number.")
+        return branch
+
     async def fetch_pr_threads(
         self,
         owner: str,
@@ -273,8 +295,8 @@ class GitReviewCoordinator:
         ]
 
     _REVIEW_STATE_QUERY = """
-    query($o:String!,$n:String!,$pr:Int!,$after:String){repository(owner:$o,name:$n){pullRequest(number:$pr){
-      reviews(first:100){pageInfo{hasNextPage} nodes{author{login} state body submittedAt}}
+    query($o:String!,$n:String!,$pr:Int!,$after:String){viewer{login} repository(owner:$o,name:$n){pullRequest(number:$pr){
+      reviews(last:100){pageInfo{hasPreviousPage} nodes{databaseId author{login} state body submittedAt}}
       reviewThreads(first:100,after:$after){pageInfo{hasNextPage endCursor}
         nodes{isResolved isOutdated comments(first:1){nodes{databaseId}}}}
     }}}
@@ -283,11 +305,13 @@ class GitReviewCoordinator:
     async def fetch_review_state(self, owner: str, repo: str, pull_number: int) -> dict[str, Any]:
         """Resolved and outdated flags per thread plus review bodies, which REST does not expose.
 
-        Returns {"threads": {root_comment_id: (resolved, outdated)}, "reviews": [...], "truncated": bool}.
+        Returns {"threads": {root_comment_id: (resolved, outdated)}, "reviews": [...], "truncated": bool,
+        "viewer": login the token belongs to}.
         """
         threads: dict[int, tuple[bool, bool]] = {}
         reviews: list[dict[str, Any]] = []
         truncated = False
+        viewer = ""
         after: str | None = None
         for _ in range(10):
             data = await self._request(
@@ -302,8 +326,9 @@ class GitReviewCoordinator:
                 raise RuntimeError(f"GitHub GraphQL error: {data['errors'][0].get('message', data['errors'])}")
             pr = data["data"]["repository"]["pullRequest"]
             if after is None:
+                viewer = (data["data"].get("viewer") or {}).get("login", "")
                 reviews = pr["reviews"]["nodes"]
-                truncated = bool(pr["reviews"]["pageInfo"]["hasNextPage"])
+                truncated = bool(pr["reviews"]["pageInfo"]["hasPreviousPage"])
             for node in pr["reviewThreads"]["nodes"]:
                 first = node["comments"]["nodes"]
                 if first:
@@ -314,7 +339,7 @@ class GitReviewCoordinator:
             after = page["endCursor"]
         else:
             truncated = True
-        return {"threads": threads, "reviews": reviews, "truncated": truncated}
+        return {"threads": threads, "reviews": reviews, "truncated": truncated, "viewer": viewer}
 
     # Inline comments are clipped so one huge comment cannot flood the output; review bodies and
     # conversation comments carry the reviewer's summary and decisions, so they are never clipped.
@@ -343,6 +368,23 @@ class GitReviewCoordinator:
                 latest[author] = (state, (r.get("submittedAt") or "")[:10])
         return [f"{a} {s} ({d})" for a, (s, d) in latest.items()]
 
+    @staticmethod
+    def feedback_items(
+        threads: list[ReviewThread],
+        reviews: list[dict[str, Any]],
+        issue_comments: list[dict[str, Any]],
+    ) -> dict[str, str]:
+        """Map the key of every item worth reading to its author; bot comments and drafts are left out."""
+        items = {f"line:{c.comment_id}": c.author for t in threads for c in t.comments}
+        items |= {
+            f"review:{r['databaseId']}": (r.get("author") or {}).get("login", "ghost")
+            for r in reviews
+            # A body-less COMMENTED review only wraps line comments, which are listed on their own.
+            if r.get("state") != "PENDING" and (r.get("body") or r.get("state") != "COMMENTED")
+        }
+        items |= {f"issue:{c['id']}": c["author"] for c in issue_comments if c.get("author_type") != "Bot"}
+        return items
+
     def format_pr_feedback_compact(
         self,
         pr_info: dict[str, Any],
@@ -352,17 +394,19 @@ class GitReviewCoordinator:
         outdated: set[int] | None = None,
         since: str | None = None,
         truncated: bool = False,
+        only: set[str] | None = None,
     ) -> str:
         """One compact text block: latest verdict per reviewer, threads (with comment ids for replying),
         every submitted review (body-less ones as a state line), conversation comments.
 
-        No diff hunks, no URLs, no bot comments; `since` keeps only items newer than that ISO time.
+        No diff hunks, no URLs, no bot comments; `since` keeps only items newer than that ISO time and
+        `only` keeps only items with these keys (see `feedback_items`).
         Review and conversation bodies are never clipped; inline comments over INLINE_COMMENT_LIMIT are.
         """
         outdated = outdated or set()
 
-        def newer(ts: str) -> bool:
-            return not since or ts > since
+        def wanted(key: str, ts: str) -> bool:
+            return (not since or ts > since) and (only is None or key in only)
 
         out = [
             f"# PR #{pr_info.get('number', '?')} {pr_info.get('title', '')} "
@@ -376,7 +420,7 @@ class GitReviewCoordinator:
         out += ["", "## Review threads"]
         shown = 0
         for t in threads:
-            fresh = [c for c in t.comments if newer(c.created_at)]
+            fresh = [c for c in t.comments if wanted(f"line:{c.comment_id}", c.created_at)]
             if not fresh:
                 continue
             shown += 1
@@ -389,7 +433,10 @@ class GitReviewCoordinator:
             out.append("(none)")
 
         out += ["", "## Reviews"]
-        review_rows = [r for r in reviews if r.get("state") != "PENDING" and newer(r.get("submittedAt") or "")]
+        review_rows = [
+            r for r in reviews
+            if r.get("state") != "PENDING" and wanted(f"review:{r.get('databaseId')}", r.get("submittedAt") or "")
+        ]
         for r in review_rows:
             author = (r.get("author") or {}).get("login", "ghost")
             head = f"- {author} [{r.get('state')}, {(r.get('submittedAt') or '')[:10]}]"
@@ -399,7 +446,10 @@ class GitReviewCoordinator:
             out.append("(none)")
 
         out += ["", "## Comments"]
-        comment_rows = [c for c in issue_comments if c.get("author_type") != "Bot" and newer(c.get("created_at", ""))]
+        comment_rows = [
+            c for c in issue_comments
+            if c.get("author_type") != "Bot" and wanted(f"issue:{c.get('id')}", c.get("created_at", ""))
+        ]
         for c in comment_rows:
             out.append(f"- {c['author']} (#{c['id']}, {c.get('created_at', '')[:10]}): {self._clip(c['body']).replace(chr(10), chr(10) + '    ')}")
         if not comment_rows:
