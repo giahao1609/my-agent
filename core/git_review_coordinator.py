@@ -10,6 +10,7 @@ import asyncio
 import json
 import os
 import re
+import shutil
 import subprocess
 import urllib.error
 import urllib.parse
@@ -80,6 +81,33 @@ def parse_github_remote(remote_url: str) -> tuple[str, str] | None:
     return None
 
 
+def token_from_gh() -> str | None:
+    """Return the token `gh auth login` keeps in the system keychain, so no config file has to hold one."""
+    # An MCP host started from the desktop does not have the shell's PATH.
+    places = os.pathsep.join(
+        [
+            os.environ.get("PATH", ""),
+            str(Path.home() / ".local/bin"),
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+        ]
+    )
+    gh = shutil.which("gh", path=places)
+    if gh is None:
+        return None
+    try:
+        result = subprocess.run(
+            [gh, "auth", "token", "--hostname", "github.com"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (subprocess.SubprocessError, OSError):
+        return None
+    return result.stdout.strip() or None if result.returncode == 0 else None
+
+
 class GitReviewCoordinator:
     """Coordinates PR review thread retrieval, contextualization, and reply posting."""
 
@@ -121,15 +149,15 @@ class GitReviewCoordinator:
         payload: dict[str, Any] | None = None,
     ) -> Any:
         """Perform a synchronous GitHub API HTTP request."""
-        if not self.token:
-            raise ValueError(
-                "GitHub token not found. Please set GITHUB_TOKEN or pass a valid token."
-            )
+        # Asked on every request, so a renewed login works without a restart.
+        token = self.token or token_from_gh()
+        if not token:
+            raise ValueError("GitHub token not found. Run `gh auth login`, or set GITHUB_TOKEN.")
 
         url = f"https://api.github.com{endpoint}"
         headers = {
             "Accept": "application/vnd.github+json",
-            "Authorization": f"Bearer {self.token}",
+            "Authorization": f"Bearer {token}",
             "X-GitHub-Api-Version": "2022-11-28",
             "User-Agent": "MyAgent-GitReviewCoordinator",
         }
