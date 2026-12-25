@@ -32,6 +32,7 @@ from core.conversation import ConversationRecord
 from core.events import AgentEvent, EventType
 from core.message import MessageRecord, MessageRole
 from core.plan import PlanRecord, PlanStepRecord
+from core import pr_preflight
 from core.plan_service import PlanService
 from core.plan_step_execution_coordinator import (
     PlanStepExecutionCoordinator,
@@ -4622,6 +4623,91 @@ async def get_new_pr_comments(
     if mark_read:
         marks.add(owner, repo_name, pull_number, set(items))
     return result
+
+
+@mcp.tool()
+async def preflight_pr(
+    workspace_path: str,
+    spec: str | None = None,
+    pull_number: int | None = None,
+    base_ref: str = "origin/aiot-develop",
+    sources_for: str | None = None,
+) -> dict[str, object]:
+    """Check a decision sheet or code slice for the mistakes reviewers keep finding. Run before /sv-pr and before
+    pushing review fixes. Read-only: it changes no file and posts nothing.
+
+    `workspace_path` is the git worktree. `spec` is the sheet's folder (`specs/<WBS-ID>-<slug>`): pass it for a
+    decision PR. `pull_number` also checks the PR body against the head. Fetch `base_ref` first, or moved line
+    citations are missed. `sources_for` (`BR-1..10, SEC-4`, with `spec`) returns only those rows beside the text
+    of every fact they cite: go through all rows this way, about ten at a time. A clean result is not a full
+    pass: do `manual_checks` too.
+    """
+    try:
+        checkout = await asyncio.to_thread(pr_preflight.Repo, workspace_path, base_ref)
+        if sources_for is not None:
+            if spec is None:
+                return {"status": "error", "error": "sources_for needs spec"}
+            return {
+                "status": "ok",
+                "rows": await asyncio.to_thread(
+                    pr_preflight.sources_of, checkout, spec, sources_for
+                ),
+            }
+        findings, lines_before = await asyncio.to_thread(
+            pr_preflight.run_local_checks, checkout, spec
+        )
+    except pr_preflight.PreflightError as exc:
+        return {"status": "error", "error": str(exc)}
+
+    if pull_number is not None:
+        detected = _git_review_coordinator.detect_repo_from_git(checkout.path)
+        if not detected:
+            return {"status": "error", "error": "no GitHub remote in this worktree"}
+        owner, repo_name = detected
+        pr_info = await _git_review_coordinator.get_pull_request(owner, repo_name, pull_number)
+        body = pr_info.get("body") or ""
+        numbers = sorted(pr_preflight.referenced_open_prs(body) - {pull_number})
+        others = await asyncio.gather(
+            *(_git_review_coordinator.get_pull_request(owner, repo_name, n) for n in numbers),
+            return_exceptions=True,
+        )
+        states = {
+            n: "merged" if other.get("merged_at") else str(other.get("state", ""))
+            for n, other in zip(numbers, others, strict=True)
+            if isinstance(other, dict)
+        }
+        threads = await _git_review_coordinator.fetch_pr_threads(owner, repo_name, pull_number)
+        author = pr_info["user"]["login"]
+        waiting = [t for t in threads if all(c.author != author for c in t.comments)]
+        if waiting:
+            findings.append(
+                pr_preflight.Finding(
+                    "P5", pr_preflight.WARN, "PR", f"{len(waiting)} review threads have no reply"
+                )
+            )
+        head_sha = str(pr_info["head"]["sha"])
+        findings += pr_preflight.check_body(
+            body,
+            head_sha=head_sha,
+            changed_files=int(pr_info["changed_files"]),
+            has_screen=pr_preflight.changes_screens(checkout.changed()),
+            lines_before_slices=lines_before,
+            states=states,
+        )
+        if head_sha != checkout.head:
+            findings.append(
+                pr_preflight.Finding(
+                    "P1", pr_preflight.WARN, "worktree", f"HEAD is not the PR head {head_sha[:8]}"
+                )
+            )
+
+    return {
+        "status": "ok",
+        "head": checkout.head,
+        "base": checkout.base,
+        "pr_body_checked": pull_number is not None,
+        **pr_preflight.summarise(findings),
+    }
 
 
 @mcp.tool()
